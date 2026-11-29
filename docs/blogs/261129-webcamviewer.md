@@ -1,0 +1,64 @@
+# 📷 Two cameras, one window: Webcam Viewer 0.5 for New Year, New Bot
+
+Hi!
+
+Sometimes, the missing piece in a robot demo is not another AI model. It is a simple way to show what is happening on the desk. 🤖
+
+While working on [New Year, New Bot](http://aka.ms/newyearnewbot), I wanted two camera angles in one window: a main view and a smaller view showing the robot. No complicated streaming setup, just the cameras and the demo.
+
+That is why I extended **Webcam Viewer** with two-camera support!
+
+## First, thanks to the original author 🙌
+
+A big thank you to **[siusun](https://github.com/siusunhub)** for creating the original [webcam-windows](https://github.com/siusunhub/webcam-windows). Its lightweight Windows tray viewer was a great starting point. Version 0.5 builds on that work in [my fork](https://github.com/elbruno/webcam-windows).
+
+## What is new?
+
+- One or two cameras in the same window.
+- Side-by-side, vertical stack, and **picture-in-picture** layouts.
+- Independent camera and resolution selection.
+- A draggable, resizable picture-in-picture inset.
+- Saved camera selections, layouts, and inset placement.
+- Independent capture sessions so one camera failure does not stop the other feed.
+
+My favorite is picture-in-picture. Keep the main angle large, put the robot in the inset, and move it wherever it works best for the demo.
+
+![Webcam Viewer picture-in-picture](261129-webcamviewer-picture-in-picture.png)
+
+Side-by-side is another handy option when both camera angles deserve equal space.
+
+![Webcam Viewer side-by-side](261129-webcamviewer-side-by-side.png)
+
+## A little C# behind the scenes
+
+The app uses **.NET 10, Windows Forms, OpenCvSharp, and DirectShow**. The layout menu is deliberately simple:
+
+```csharp
+AddLayoutItem(layout, "Side by side", CameraLayoutMode.SideBySide);
+AddLayoutItem(layout, "Vertical stack", CameraLayoutMode.Vertical);
+AddLayoutItem(layout, "Picture-in-picture", CameraLayoutMode.PictureInPicture);
+```
+
+Each camera has its own capture session. The UI takes the latest available frame instead of building up a queue of old frames.
+
+I also added recovery for failed resolution changes in single-camera mode. The app attempts to reopen the previous resolution instead of leaving the camera unusable. That recovery has automated test coverage, but still needs a hardware retest.
+
+## Give it a try
+
+Download [version 0.5](https://github.com/elbruno/webcam-windows/releases/tag/v0.5), extract **all files**, and run `WebcamWindows.exe`. You need the **.NET 10 Desktop Runtime for Windows x64**.
+
+Right-click the video area, select **Camera Mode → Two cameras**, choose your primary and secondary cameras, then select **Camera Layout → Picture-in-picture**.
+
+To build your own copy:
+
+```powershell
+dotnet publish .\WebcamWindows\WebcamWindows.csproj `
+  -c Release -r win-x64 --self-contained false `
+  -o .\publish\WebcamViewer-0.5
+```
+
+I tested side-by-side and picture-in-picture with a Sony ZV-E10 and a USB camera. Both views worked nicely, and 23 automated tests pass.
+
+A small tool, but a useful addition to the [New Year, New Bot](http://aka.ms/newyearnewbot) demos!
+
+Happy coding!
