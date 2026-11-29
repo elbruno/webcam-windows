@@ -9,6 +9,32 @@ namespace WebcamWindows.Tests
     public class DualViewerTests
     {
         [Fact]
+        public void FailedResolutionChangeRecoversAndReportsBothFailures()
+        {
+            var changeError = new InvalidOperationException("change failed");
+            var recoveryError = new InvalidOperationException("recovery failed");
+            bool recovered = false;
+            var result = MainForm.TryResolutionChange(() => throw changeError, () => recovered = true);
+            Assert.True(recovered);
+            Assert.Same(changeError, result.ChangeError);
+            Assert.Null(result.RecoveryError);
+
+            result = MainForm.TryResolutionChange(() => throw changeError, () => throw recoveryError);
+            Assert.Same(changeError, result.ChangeError);
+            Assert.Same(recoveryError, result.RecoveryError);
+        }
+
+        [Fact]
+        public void SuccessfulResolutionChangeDoesNotRecover()
+        {
+            bool recovered = false;
+            var result = MainForm.TryResolutionChange(() => { }, () => recovered = true);
+            Assert.False(recovered);
+            Assert.Null(result.ChangeError);
+            Assert.Null(result.RecoveryError);
+        }
+
+        [Fact]
         public void InsetKeepsNormalizedPositionAndAspectAcrossWindowSizes()
         {
             Rectangle large = CameraLayout.Inset(new Size(1200, 900), 0.2, 0.3, 0.25, 4.0 / 3);
@@ -69,6 +95,7 @@ namespace WebcamWindows.Tests
             using var json = JsonDocument.Parse("""{"LastWebcamName":"Webcam","ResolutionWidth":640}""");
             DualViewerSettings settings = DualViewerSettings.Read(json.RootElement);
             Assert.Equal(CameraLayoutMode.Single, settings.Layout);
+            Assert.Equal(CameraLayoutMode.SideBySide, settings.LastDualLayout);
             Assert.Null(settings.SecondaryDeviceId);
             Assert.Equal(0.28, settings.InsetWidth);
         }
@@ -87,9 +114,22 @@ namespace WebcamWindows.Tests
             Assert.Equal("Cam", settings.SecondaryName);
             Assert.Equal(new Size(1280, 720), settings.SecondaryResolution);
             Assert.Equal(CameraLayoutMode.PictureInPicture, settings.Layout);
+            Assert.Equal(CameraLayoutMode.PictureInPicture, settings.LastDualLayout);
             Assert.Equal(1, settings.InsetX);
             Assert.Equal(0, settings.InsetY);
             Assert.Equal(0.4, settings.InsetWidth);
+        }
+
+        [Theory]
+        [InlineData("Vertical", "Vertical")]
+        [InlineData("Single", "SideBySide")]
+        [InlineData("invalid", "SideBySide")]
+        public void SingleModeRestoresOnlyValidTwoCameraLayouts(string savedLayout, string expected)
+        {
+            using var json = JsonDocument.Parse($$"""{"CameraLayout":"Single","LastDualLayout":"{{savedLayout}}"}""");
+            DualViewerSettings settings = DualViewerSettings.Read(json.RootElement);
+            Assert.Equal(CameraLayoutMode.Single, settings.Layout);
+            Assert.Equal(expected, settings.LastDualLayout.ToString());
         }
 
         [Fact]

@@ -79,6 +79,7 @@ namespace WebcamWindows
         public string SecondaryName;
         public Size SecondaryResolution;
         public CameraLayoutMode Layout = CameraLayoutMode.Single;
+        public CameraLayoutMode LastDualLayout = CameraLayoutMode.SideBySide;
         public double InsetX = 0.68;
         public double InsetY = 0.65;
         public double InsetWidth = 0.28;
@@ -101,6 +102,12 @@ namespace WebcamWindows
             if (root.TryGetProperty("CameraLayout", out var layout) && layout.ValueKind == JsonValueKind.String &&
                 Enum.TryParse(layout.GetString(), out CameraLayoutMode parsed) && Enum.IsDefined(parsed))
                 settings.Layout = parsed;
+            if (settings.Layout != CameraLayoutMode.Single)
+                settings.LastDualLayout = settings.Layout;
+            if (root.TryGetProperty("LastDualLayout", out var lastLayout) && lastLayout.ValueKind == JsonValueKind.String &&
+                Enum.TryParse(lastLayout.GetString(), out CameraLayoutMode parsedLast) &&
+                Enum.IsDefined(parsedLast) && parsedLast != CameraLayoutMode.Single)
+                settings.LastDualLayout = parsedLast;
             if (root.TryGetProperty("InsetX", out var x) && x.ValueKind == JsonValueKind.Number &&
                 x.TryGetDouble(out double dx) && double.IsFinite(dx))
                 settings.InsetX = Math.Clamp(dx, 0, 1);
@@ -145,6 +152,7 @@ namespace WebcamWindows
         private readonly CameraSlot primarySlot = new CameraSlot();
         private readonly CameraSlot secondarySlot = new CameraSlot();
         private CameraLayoutMode layoutMode = CameraLayoutMode.Single;
+        private CameraLayoutMode lastDualLayout = CameraLayoutMode.SideBySide;
         private string savedPrimaryDeviceId;
         private double insetX = 0.68;
         private double insetY = 0.65;
@@ -348,15 +356,22 @@ namespace WebcamWindows
 
         private void AddDualViewerMenus()
         {
-            var layout = new ToolStripMenuItem("Camera Layout");
-            AddLayoutItem(layout, "Single camera", CameraLayoutMode.Single);
-            AddLayoutItem(layout, "Side by side", CameraLayoutMode.SideBySide);
-            AddLayoutItem(layout, "Vertical stack", CameraLayoutMode.Vertical);
-            AddLayoutItem(layout, "Picture-in-picture", CameraLayoutMode.PictureInPicture);
-            trayContextMenu.Items.Add(layout);
+            var mode = new ToolStripMenuItem("Camera Mode");
+            var single = new ToolStripMenuItem("One camera") { Checked = layoutMode == CameraLayoutMode.Single };
+            single.Click += async (s, e) => await SetLayoutAsync(CameraLayoutMode.Single);
+            mode.DropDownItems.Add(single);
+            var dual = new ToolStripMenuItem("Two cameras") { Checked = layoutMode != CameraLayoutMode.Single };
+            dual.Click += async (s, e) => await SetLayoutAsync(lastDualLayout);
+            mode.DropDownItems.Add(dual);
+            trayContextMenu.Items.Add(mode);
 
             if (layoutMode != CameraLayoutMode.Single)
             {
+                var layout = new ToolStripMenuItem("Camera Layout");
+                AddLayoutItem(layout, "Side by side", CameraLayoutMode.SideBySide);
+                AddLayoutItem(layout, "Vertical stack", CameraLayoutMode.Vertical);
+                AddLayoutItem(layout, "Picture-in-picture", CameraLayoutMode.PictureInPicture);
+                trayContextMenu.Items.Add(layout);
                 trayContextMenu.Items.Add(CreateCameraMenu("Primary Camera", primarySlot, secondarySlot));
                 trayContextMenu.Items.Add(CreateCameraMenu("Secondary Camera", secondarySlot, primarySlot));
                 trayContextMenu.Items.Add(CreateResolutionMenu("Primary Resolution", primarySlot));
@@ -462,6 +477,8 @@ namespace WebcamWindows
                 }
             }
             layoutMode = value;
+            if (value != CameraLayoutMode.Single)
+                lastDualLayout = value;
             if (value == CameraLayoutMode.Single)
             {
                 savedPrimaryDeviceId = primarySlot.DeviceId;
@@ -837,6 +854,7 @@ namespace WebcamWindows
             secondarySlot.DeviceName = settings.SecondaryName;
             secondarySlot.PreferredResolution = settings.SecondaryResolution;
             layoutMode = settings.Layout;
+            lastDualLayout = settings.LastDualLayout;
             insetX = settings.InsetX;
             insetY = settings.InsetY;
             insetWidth = settings.InsetWidth;

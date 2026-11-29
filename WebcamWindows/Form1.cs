@@ -31,10 +31,11 @@ namespace WebcamWindows
     public partial class MainForm : Form
     {
 
-        private string version = "0.4";
+        private static readonly string version = typeof(MainForm).Assembly.GetName().Version.ToString(2);
 
         // Core components
         private VideoCapture videoCapture;
+        private int consecutiveReadFailures;
         private Timer frameTimer;
         private Timer clockTimer;
         
@@ -539,7 +540,7 @@ namespace WebcamWindows
                         
                         if (!videoCapture.IsOpened())
                         {
-                            throw new Exception("Failed to open webcam - it may be in use by another application");
+                            throw new Exception("Failed to open webcam.");
                         }
                         
                         try
@@ -557,7 +558,7 @@ namespace WebcamWindows
                         {
                             if (!videoCapture.Read(testFrame) || testFrame.Empty())
                             {
-                                throw new Exception("Webcam opened but cannot read frames");
+                                throw new Exception("Webcam opened but cannot read frames.");
                             }
                         }
 
@@ -608,13 +609,16 @@ namespace WebcamWindows
                             var height = (int)videoCapture.Get(VideoCaptureProperties.FrameHeight);
                             currentResolution = new Size(width, height);
                         }
-                        
+
+                        VerifyCaptureFrames(videoCapture);
+
                         // If we get here, webcam started successfully - remove from failed list
                         failedWebcamIndices.Remove(deviceIndex);
                         
                         UpdateWindowTitle(availableWebcams[deviceIndex]);
                         UpdateTrayMenu();
                         ClearDisabledScreen();
+                        consecutiveReadFailures = 0;
                         frameTimer.Start();
                         SaveSettings();
                         
@@ -639,7 +643,7 @@ namespace WebcamWindows
                 }
                 catch { }
                 
-                throw new Exception($"Failed to start webcam '{availableWebcams[deviceIndex]}': {ex.Message}");
+                throw new Exception($"Failed to start webcam '{availableWebcams[deviceIndex]}': {ex.Message} {OpenCvCameraCapture.CameraHelp}", ex);
             }
             
             return false;
@@ -722,6 +726,7 @@ namespace WebcamWindows
             if (isDisposing || videoCapture == null || !isWebcamEnabled) 
                 return;
             
+            bool receivedFrame = false;
             try
             {
                 lock (lockObject)
@@ -733,6 +738,7 @@ namespace WebcamWindows
                             if (videoCapture.Read(frame) && !frame.Empty())
                             {
                                 DisplayFrame(frame);
+                                receivedFrame = true;
                             }
                         }
                     }
@@ -741,11 +747,23 @@ namespace WebcamWindows
             catch (Exception ex)
             {
                 System.Diagnostics.Debug.WriteLine($"Frame capture error: {ex.Message}");
-                
-                if (ex.Message.Contains("disposed") || ex.Message.Contains("released"))
-                {
-                    frameTimer?.Stop();
-                }
+            }
+            HandleSingleCameraReadResult(receivedFrame);
+        }
+
+        private void HandleSingleCameraReadResult(bool receivedFrame)
+        {
+            if (receivedFrame)
+                consecutiveReadFailures = 0;
+            else if (++consecutiveReadFailures >= 3)
+            {
+                string cameraName = currentWebcamName;
+                StopWebcam();
+                currentWebcamName = cameraName;
+                failedWebcamIndices.Add(currentDeviceIndex);
+                UpdateWindowTitle(cameraName);
+                UpdateTrayMenu();
+                ShowStatusScreen("CAMERA STOPPED DELIVERING FRAMES\nCheck camera permissions and connections.\nClose other apps using the camera.\nUse Refresh Webcams to retry.", Color.DarkRed);
             }
         }
 
@@ -1044,10 +1062,8 @@ namespace WebcamWindows
                             webcamItem.Font = baseFont;
                         }
                         
-                        // Disable failed webcams so they can't be selected
                         if (isFailed)
                         {
-                            webcamItem.Enabled = false;
                             webcamItem.ForeColor = Color.Gray;
                         }
                         
@@ -1064,8 +1080,8 @@ namespace WebcamWindows
                     webcamMenu.DropDownItems.Add(noWebcamItem);
                 }
                 
-                trayContextMenu.Items.Add(webcamMenu);
-                webcamMenu.Enabled = layoutMode == CameraLayoutMode.Single;
+                if (layoutMode == CameraLayoutMode.Single)
+                    trayContextMenu.Items.Add(webcamMenu);
 
                 // Resolution submenu
                 ToolStripMenuItem resolutionMenu = new ToolStripMenuItem("Resolution");
@@ -1078,8 +1094,8 @@ namespace WebcamWindows
                 {
                     AddResolutionsToMenu(resolutionMenu);
                 }
-                trayContextMenu.Items.Add(resolutionMenu);
-                resolutionMenu.Enabled = resolutionMenu.Enabled && layoutMode == CameraLayoutMode.Single;
+                if (layoutMode == CameraLayoutMode.Single)
+                    trayContextMenu.Items.Add(resolutionMenu);
                 AddDualViewerMenus();
                 
                 // Refresh webcams
@@ -1442,82 +1458,110 @@ namespace WebcamWindows
                 return;
             }
 
+            string cameraName = currentWebcamName;
+            int deviceIndex = currentDeviceIndex;
+            this.Cursor = Cursors.WaitCursor;
+            frameTimer.Stop();
+            ShowSwitchingScreen($"CHANGING TO {width}x{height}...");
             try
             {
-                this.Cursor = Cursors.WaitCursor;
-                ShowSwitchingScreen($"CHANGING TO {width}x{height}...");
-                
-                lock (lockObject)
+                var result = TryResolutionChange(() =>
                 {
-                    if (videoCapture == null || !videoCapture.IsOpened())
+                    lock (lockObject)
                     {
-                        throw new Exception("Webcam not available for resolution change");
+                        if (videoCapture == null || !videoCapture.IsOpened())
+                            throw new InvalidOperationException("Webcam not available for resolution change.");
+
+                        videoCapture.Set(VideoCaptureProperties.FrameWidth, width);
+                        videoCapture.Set(VideoCaptureProperties.FrameHeight, height);
+                        System.Threading.Thread.Sleep(200);
+
+                        var actualWidth = (int)videoCapture.Get(VideoCaptureProperties.FrameWidth);
+                        var actualHeight = (int)videoCapture.Get(VideoCaptureProperties.FrameHeight);
+                        if (actualWidth != width || actualHeight != height)
+                            throw new InvalidOperationException($"Camera selected {actualWidth}x{actualHeight} instead.");
+
+                        VerifyCaptureFrames(videoCapture);
+                        currentResolution = new Size(actualWidth, actualHeight);
+                        savedWidth = actualWidth;
+                        savedHeight = actualHeight;
                     }
-                    
-                    frameTimer?.Stop();
-                    
-                    videoCapture.Set(VideoCaptureProperties.FrameWidth, width);
-                    videoCapture.Set(VideoCaptureProperties.FrameHeight, height);
-                    
-                    System.Threading.Thread.Sleep(200);
-                    
-                    var actualWidth = (int)videoCapture.Get(VideoCaptureProperties.FrameWidth);
-                    var actualHeight = (int)videoCapture.Get(VideoCaptureProperties.FrameHeight);
-                    
-                    using (var testFrame = new Mat())
-                    {
-                        for (int attempts = 0; attempts < 3; attempts++)
-                        {
-                            if (videoCapture.Read(testFrame) && !testFrame.Empty())
-                            {
-                                break;
-                            }
-                            System.Threading.Thread.Sleep(100);
-                        }
-                        
-                        if (testFrame.Empty())
-                        {
-                            throw new Exception($"Cannot capture frames at resolution {actualWidth}x{actualHeight}");
-                        }
-                    }
-                    
-                    currentResolution = new Size(actualWidth, actualHeight);
-                    savedWidth = actualWidth;
-                    savedHeight = actualHeight;
-                    frameTimer?.Start();
-                    
-                    System.Diagnostics.Debug.WriteLine($"Resolution changed successfully to {actualWidth}x{actualHeight}");
+                }, () =>
+                {
+                    savedWidth = currentWidth;
+                    savedHeight = currentHeight;
+                    currentResolution = new Size(currentWidth, currentHeight);
+                    if (!StartWebcam(deviceIndex))
+                        throw new InvalidOperationException("The previous camera could not be restarted.");
+                });
+
+                if (result.ChangeError == null)
+                {
+                    consecutiveReadFailures = 0;
+                    frameTimer.Start();
+                    UpdateTrayMenu();
+                    ClearDisabledScreen();
+                    SaveSettings();
                 }
-                
-                UpdateTrayMenu();
-                ClearDisabledScreen();
-                SaveSettings();
-                
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"Resolution change failed: {ex.Message}");
-                
-                try
+                else
                 {
-                    if (videoCapture != null && videoCapture.IsOpened() && isWebcamEnabled)
+                    System.Diagnostics.Debug.WriteLine($"Resolution change failed: {result.ChangeError}");
+                    if (result.RecoveryError == null)
                     {
-                        frameTimer?.Start();
+                        MessageBox.Show($"Failed to change resolution to {width}x{height}:\n{result.ChangeError.Message}\n\nCamera resumed at {currentResolution.Width}x{currentResolution.Height}.",
+                            "Resolution Change Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    }
+                    else
+                    {
+                        System.Diagnostics.Debug.WriteLine($"Camera recovery failed: {result.RecoveryError}");
+                        currentWebcamName = cameraName;
+                        UpdateWindowTitle(cameraName);
+                        UpdateTrayMenu();
+                        ShowStatusScreen("CAMERA RECOVERY FAILED\nSelect the camera or use Refresh Webcams to retry.", Color.DarkRed);
+                        MessageBox.Show($"Failed to change resolution to {width}x{height}:\n{result.ChangeError.Message}\n\nCould not restore {currentWidth}x{currentHeight}:\n{result.RecoveryError.Message}\n\n{OpenCvCameraCapture.CameraHelp}",
+                            "Camera Recovery Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     }
                 }
-                catch { }
-                
-                MessageBox.Show($"Failed to change resolution to {width}x{height}:\n{ex.Message}\n\nThe webcam may not support this resolution.", 
-                               "Resolution Change Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                
-                UpdateTrayMenu();
-                ClearDisabledScreen();
-                SaveSettings();
             }
             finally
             {
                 this.Cursor = Cursors.Default;
             }
+        }
+
+        internal static (Exception ChangeError, Exception RecoveryError) TryResolutionChange(Action change, Action recover)
+        {
+            try
+            {
+                change();
+                return (null, null);
+            }
+            catch (Exception changeError)
+            {
+                try
+                {
+                    recover();
+                    return (changeError, null);
+                }
+                catch (Exception recoveryError)
+                {
+                    return (changeError, recoveryError);
+                }
+            }
+        }
+
+        private static void VerifyCaptureFrames(VideoCapture capture)
+        {
+            for (int attempts = 0; attempts < 3; attempts++)
+            {
+                using (var testFrame = new Mat())
+                {
+                    if (capture.Read(testFrame) && !testFrame.Empty())
+                        return;
+                }
+                System.Threading.Thread.Sleep(100);
+            }
+            throw new InvalidOperationException("The camera did not deliver frames at the selected resolution.");
         }
 
         private void EnableDisableMenuItem_Click(object sender, EventArgs e)
@@ -1937,6 +1981,7 @@ namespace WebcamWindows
                     SecondaryResolutionWidth = secondarySlot.PreferredResolution.Width,
                     SecondaryResolutionHeight = secondarySlot.PreferredResolution.Height,
                     CameraLayout = layoutMode.ToString(),
+                    LastDualLayout = lastDualLayout.ToString(),
                     InsetX = insetX,
                     InsetY = insetY,
                     InsetWidth = insetWidth

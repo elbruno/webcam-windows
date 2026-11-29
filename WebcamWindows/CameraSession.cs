@@ -28,6 +28,7 @@ namespace WebcamWindows
 
     internal sealed class OpenCvCameraCapture : ICameraCapture
     {
+        internal const string CameraHelp = "Check Windows camera and desktop app permissions, make sure the camera is connected and not in use by another app, then refresh or reselect it to retry.";
         private readonly VideoCapture capture;
 
         public OpenCvCameraCapture(int deviceIndex, System.Drawing.Size? requestedResolution,
@@ -38,7 +39,7 @@ namespace WebcamWindows
             {
                 if (!capture.Open(deviceIndex, backend))
                 {
-                    throw new InvalidOperationException("The camera could not be opened. It may be disconnected or in use.");
+                    throw new InvalidOperationException($"The camera could not be opened. {CameraHelp}");
                 }
 
                 capture.Set(VideoCaptureProperties.Fps, 30);
@@ -269,7 +270,7 @@ namespace WebcamWindows
                         {
                             frame?.Dispose();
                             if (++failures >= MaximumConsecutiveReadFailures)
-                                throw new InvalidOperationException("The camera stopped delivering frames.");
+                                throw new InvalidOperationException($"The camera stopped delivering frames. {OpenCvCameraCapture.CameraHelp}");
 
                             if (cancellation.Token.WaitHandle.WaitOne(33))
                                 break;

@@ -82,6 +82,22 @@ namespace WebcamWindows.Tests
 
             try
             {
+                Invoke(form, "HandleSingleCameraReadResult", false);
+                Invoke(form, "HandleSingleCameraReadResult", false);
+                Invoke(form, "HandleSingleCameraReadResult", true);
+                Assert.Equal(0, Field<int>(form, "consecutiveReadFailures"));
+                Invoke(form, "HandleSingleCameraReadResult", false);
+                Invoke(form, "HandleSingleCameraReadResult", false);
+                Assert.Empty(Field<HashSet<int>>(form, "failedWebcamIndices"));
+                Invoke(form, "HandleSingleCameraReadResult", false);
+                Assert.Contains(0, Field<HashSet<int>>(form, "failedWebcamIndices"));
+                Assert.NotNull(Field<Panel>(form, "videoPanel").BackgroundImage);
+                var failedCameraMenu = Field<ContextMenuStrip>(form, "trayContextMenu").Items.Cast<ToolStripItem>()
+                    .OfType<ToolStripMenuItem>().Single(item => item.Text == "Select Webcam");
+                Assert.True(failedCameraMenu.DropDownItems.Cast<ToolStripItem>()
+                    .Single(item => item.Text.Contains("[ERROR]")).Enabled);
+                Field<HashSet<int>>(form, "failedWebcamIndices").Clear();
+
                 await InvokeTask(form, "SetLayoutAsync", CameraLayoutMode.SideBySide);
                 Assert.Equal(2, captures.Count);
                 captures[0].Add(Color.Red);
@@ -105,6 +121,12 @@ namespace WebcamWindows.Tests
                 Assert.InRange(Math.Abs(firstView.Width - secondView.Width), 0, 1);
 
                 var menu = Field<ContextMenuStrip>(form, "trayContextMenu");
+                var modeMenu = menu.Items.Cast<ToolStripItem>()
+                    .OfType<ToolStripMenuItem>().Single(item => item.Text == "Camera Mode");
+                Assert.True(modeMenu.DropDownItems.Cast<ToolStripMenuItem>()
+                    .Single(item => item.Text == "Two cameras").Checked);
+                Assert.Contains(menu.Items.Cast<ToolStripItem>(), item => item.Text == "Camera Layout");
+                Assert.DoesNotContain(menu.Items.Cast<ToolStripItem>(), item => item.Text == "Select Webcam" || item.Text == "Resolution");
                 Assert.Contains(menu.Items.Cast<ToolStripItem>(), item => item.Text == "Primary Camera");
                 Assert.Contains(menu.Items.Cast<ToolStripItem>(), item => item.Text == "Secondary Resolution");
 
@@ -221,6 +243,21 @@ namespace WebcamWindows.Tests
                 Assert.False(Field<bool>(form, "isWebcamEnabled"));
                 Assert.Null(Field<CameraSession>(primary, "Session"));
                 Assert.Null(Field<CameraSession>(secondary, "Session"));
+                Assert.Equal(CameraLayoutMode.PictureInPicture, Field<CameraLayoutMode>(form, "lastDualLayout"));
+                Assert.DoesNotContain(menu.Items.Cast<ToolStripItem>(), item => item.Text == "Camera Layout" || item.Text == "Primary Camera");
+                Assert.Contains(menu.Items.Cast<ToolStripItem>(), item => item.Text == "Select Webcam");
+                Invoke(form, "SaveSettings");
+                using (var restored = new MainForm(settingsPath))
+                {
+                    Field<NotifyIcon>(restored, "trayIcon").Visible = false;
+                    Invoke(restored, "LoadSettings");
+                    Assert.Equal(CameraLayoutMode.Single, Field<CameraLayoutMode>(restored, "layoutMode"));
+                    Assert.Equal(CameraLayoutMode.PictureInPicture, Field<CameraLayoutMode>(restored, "lastDualLayout"));
+                }
+                modeMenu = menu.Items.Cast<ToolStripItem>()
+                    .OfType<ToolStripMenuItem>().Single(item => item.Text == "Camera Mode");
+                modeMenu.DropDownItems.Cast<ToolStripItem>().Single(item => item.Text == "Two cameras").PerformClick();
+                await WaitUntil(() => Field<CameraLayoutMode>(form, "layoutMode") == CameraLayoutMode.PictureInPicture);
             }
             finally
             {

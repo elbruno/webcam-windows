@@ -2,16 +2,43 @@
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-blue.svg)](https://microsoft.com/windows)
 [![Target Framework](https://img.shields.io/badge/.NET-10.0%20WinForms-purple.svg)](https://dotnet.microsoft.com/)
-[![Version](https://img.shields.io/badge/Version-0.4-green.svg)](https://github.com/siusunhub/webcam-windows)
+[![Version](https://img.shields.io/badge/Version-0.5-green.svg)](https://github.com/elbruno/webcam-windows/releases/tag/v0.5)
 [![License](https://img.shields.io/badge/License-MIT-orange.svg)](LICENSE)
 
-A tiny Windows tray application that shows any webcam in a clean, borderless window.  
+A tiny Windows tray application that shows one or two webcams in a clean, resizable window, including picture-in-picture.
 Originally built to use the **Blackmagic ATEM Mini Pro** USB-C output (set to Multiview) as a simple, always-visible webcam window, without all the extra UI and clutter of typical webcam/streaming software.
 
 ![Screenshot](assets/screenshots.png)
 
 The app is written in C# using Windows Forms, OpenCvSharp and DirectShow.
 
+## New in 0.5: two cameras, one window
+
+Keep your main camera large and your second angle in a movable, resizable inset, or use side-by-side and vertical layouts.
+
+- Explicit **One camera / Two cameras** choices in `Camera Mode`.
+- Independent camera and resolution selection for each feed.
+- Saved layouts, camera selections, resolutions, and picture-in-picture placement.
+- Independent capture sessions so a failed camera does not stop the other feed.
+- Resolution-change recovery in single-camera mode, with failed cameras available for retry.
+
+### Side by side
+
+![Two cameras displayed side by side](assets/two-cameras-side-by-side.png)
+
+### Picture-in-picture
+
+![Main camera with a movable second-camera inset](assets/two-cameras-picture-in-picture.png)
+
+Both layouts were tested with a Sony ZV-E10 and a USB Camera. The USB Camera was reported working at its maximum resolution in two-camera mode. Single-camera resolution recovery is covered by simulated tests and still needs a hardware retest.
+
+## Download and run
+
+Download the Windows x64 ZIP from [release 0.5](https://github.com/elbruno/webcam-windows/releases/tag/v0.5), extract **all files** into a folder, and run `WebcamWindows.exe`.
+
+Install the [.NET 10 Desktop Runtime for Windows x64](https://dotnet.microsoft.com/download/dotnet/10.0) first. The download is framework-dependent, not a self-contained runtime.
+
+Right-click the video area or tray icon to select `Camera Mode`. For two cameras, choose `Primary Camera`, `Secondary Camera`, and `Camera Layout`. In picture-in-picture mode, drag the inset to move it or its bottom-right corner to resize it.
 
 ## Why?
 
@@ -37,17 +64,19 @@ So this project is a minimal viewer that:
 - **Multi-camera support**
   - Enumerates all DirectShow video devices (e.g. ATEM, USB webcams, capture cards)
   - Switch cameras from the tray context menu (`Select Webcam`)
-  - Choose `Camera Layout` to view two distinct cameras side by side, stacked vertically, or in picture-in-picture
+  - Use `Camera Mode` to choose one or two cameras. In two-camera mode, choose `Camera Layout` for side by side, vertical stack, or picture-in-picture
+  - The last two-camera layout is remembered when switching modes
   - In two-camera mode, select each camera and its resolution independently from the context menu
   - Drag the picture-in-picture view to move it, or drag its bottom-right corner to resize it
   - If a camera fails or disconnects, the other camera continues; refresh or reselect the failed camera to retry
-  - In single-camera mode, failed devices are marked as `[ERROR]` and can be refreshed
+  - In single-camera mode, failed devices are marked as `[ERROR]` and can be reselected or refreshed
 
 - **Resolution management**
   - Uses DirectShow to discover all supported video formats/resolutions
-  - Automatically selects the **smallest** available resolution on startup (to keep CPU/bandwidth low)
+  - Restores the saved resolution when available, otherwise selects the **smallest** available resolution (to keep CPU/bandwidth low)
   - Manual selection of resolution from the `Resolution` submenu
   - Separate “Refresh Resolutions” action if devices change at runtime
+  - If a resolution change fails, the app attempts to reopen the previous resolution and reports if recovery also fails
 
 - **Resizable window and Windows Snap**
   - Resize the bordered window or use Windows Snap to place it alongside other windows.
@@ -58,7 +87,7 @@ So this project is a minimal viewer that:
   - Always-visible tray icon with context menu:
     - `Select Webcam`
     - `Resolution`
-    - `Camera Layout`, plus primary and secondary camera and resolution menus in two-camera mode
+    - `Camera Mode`, plus `Camera Layout` and primary and secondary camera and resolution menus in two-camera mode
     - `Refresh Webcams`
     - `Enable / Disable Webcam`
     - `Background Color`
@@ -110,9 +139,17 @@ dotnet test WebcamWindows.sln
 
 The camera session tests use simulated captures and do not access physical cameras.
 
+Create a copy-ready Release folder:
+
+```powershell
+dotnet publish .\WebcamWindows\WebcamWindows.csproj -c Release -r win-x64 --self-contained false -o .\publish\WebcamViewer-0.5
+```
+
+Copy the entire output folder, including the native OpenCV DLLs. Build outputs and local camera settings are not committed to Git; the published ZIP is provided as a release asset.
 
 ## Limitations / Notes
 
+- **Camera permissions**: In Windows Settings, open **Privacy & security > Camera** and enable both camera access and access for desktop apps. Close other apps using the camera, then use `Refresh Webcams` to retry.
 - **Two-camera compatibility** – simultaneous capture depends on the camera drivers and available USB bandwidth. Some devices cannot be used together or while another application holds them.
 - **Unresponsive drivers** – a camera driver that never returns from a capture call can delay releasing that device. The other camera and the application remain responsive.
 - **No audio** – video-only viewer, no audio capture.  

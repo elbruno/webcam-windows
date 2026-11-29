@@ -34,5 +34,13 @@ using System.Runtime.Versioning;
 //      Build Number
 //      Revision
 //
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion(WebcamWindows.AppVersion.Value)]
+[assembly: AssemblyFileVersion(WebcamWindows.AppVersion.Value)]
+
+namespace WebcamWindows
+{
+    internal static class AppVersion
+    {
+        internal const string Value = "0.5.0.0";
+    }
+}
