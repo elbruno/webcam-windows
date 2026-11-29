@@ -1,0 +1,845 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Linq;
+using System.Text.Json;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+
+namespace WebcamWindows
+{
+    internal enum CameraLayoutMode
+    {
+        Single,
+        SideBySide,
+        Vertical,
+        PictureInPicture
+    }
+
+    internal static class CameraLayout
+    {
+        public static Rectangle Inset(Size container, double x, double y, double width, double aspect)
+        {
+            if (container.Width <= 0 || container.Height <= 0)
+                return Rectangle.Empty;
+
+            if (!double.IsFinite(aspect) || aspect <= 0)
+                aspect = 4.0 / 3.0;
+            if (!double.IsFinite(x)) x = 0.68;
+            if (!double.IsFinite(y)) y = 0.65;
+            if (!double.IsFinite(width) || width <= 0) width = 0.28;
+
+            int maximumWidth = Math.Max(1, (int)Math.Min(container.Width, Math.Floor(container.Height * aspect)));
+            int minimumWidth = Math.Min(80, maximumWidth);
+            int insetWidth = (int)Math.Clamp(Math.Round(width * container.Width), minimumWidth, maximumWidth);
+            int insetHeight = (int)Math.Clamp(Math.Round(insetWidth / aspect), 1, container.Height);
+            int left = (int)Math.Clamp(Math.Round(x * container.Width), 0, container.Width - insetWidth);
+            int top = (int)Math.Clamp(Math.Round(y * container.Height), 0, container.Height - insetHeight);
+            return new Rectangle(left, top, insetWidth, insetHeight);
+        }
+    }
+
+    internal sealed class CameraDevice
+    {
+        public CameraDevice(string name, string id, int captureIndex, bool usesDirectShow = true)
+        {
+            Name = name;
+            Id = string.IsNullOrEmpty(id) ? $"index:{captureIndex}:{name}" : id;
+            CaptureIndex = captureIndex;
+            UsesDirectShow = usesDirectShow;
+        }
+
+        public string Name { get; }
+        public string Id { get; }
+        public int CaptureIndex { get; }
+        public bool UsesDirectShow { get; }
+
+        public static int FindIndex(IReadOnlyList<CameraDevice> devices, string id, string name)
+        {
+            for (int i = 0; i < devices.Count; i++)
+            {
+                if (!string.IsNullOrEmpty(id))
+                {
+                    if (string.Equals(devices[i].Id, id, StringComparison.OrdinalIgnoreCase))
+                        return i;
+                }
+                else if (!string.IsNullOrEmpty(name) && devices[i].Name == name)
+                {
+                    return i;
+                }
+            }
+            return -1;
+        }
+    }
+
+    internal sealed class DualViewerSettings
+    {
+        public string PrimaryDeviceId;
+        public string SecondaryDeviceId;
+        public string SecondaryName;
+        public Size SecondaryResolution;
+        public CameraLayoutMode Layout = CameraLayoutMode.Single;
+        public double InsetX = 0.68;
+        public double InsetY = 0.65;
+        public double InsetWidth = 0.28;
+
+        public static DualViewerSettings Read(JsonElement root)
+        {
+            var settings = new DualViewerSettings();
+            if (root.TryGetProperty("PrimaryDeviceId", out var primary) && primary.ValueKind == JsonValueKind.String)
+                settings.PrimaryDeviceId = primary.GetString();
+            if (root.TryGetProperty("SecondaryDeviceId", out var secondary) && secondary.ValueKind == JsonValueKind.String)
+                settings.SecondaryDeviceId = secondary.GetString();
+            if (root.TryGetProperty("SecondaryWebcamName", out var name) && name.ValueKind == JsonValueKind.String)
+                settings.SecondaryName = name.GetString();
+            int width = root.TryGetProperty("SecondaryResolutionWidth", out var w) &&
+                w.ValueKind == JsonValueKind.Number && w.TryGetInt32(out int sw) ? sw : 0;
+            int height = root.TryGetProperty("SecondaryResolutionHeight", out var h) &&
+                h.ValueKind == JsonValueKind.Number && h.TryGetInt32(out int sh) ? sh : 0;
+            if (width > 0 && height > 0)
+                settings.SecondaryResolution = new Size(width, height);
+            if (root.TryGetProperty("CameraLayout", out var layout) && layout.ValueKind == JsonValueKind.String &&
+                Enum.TryParse(layout.GetString(), out CameraLayoutMode parsed) && Enum.IsDefined(parsed))
+                settings.Layout = parsed;
+            if (root.TryGetProperty("InsetX", out var x) && x.ValueKind == JsonValueKind.Number &&
+                x.TryGetDouble(out double dx) && double.IsFinite(dx))
+                settings.InsetX = Math.Clamp(dx, 0, 1);
+            if (root.TryGetProperty("InsetY", out var y) && y.ValueKind == JsonValueKind.Number &&
+                y.TryGetDouble(out double dy) && double.IsFinite(dy))
+                settings.InsetY = Math.Clamp(dy, 0, 1);
+            if (root.TryGetProperty("InsetWidth", out var iw) && iw.ValueKind == JsonValueKind.Number &&
+                iw.TryGetDouble(out double dw) && double.IsFinite(dw) && dw > 0)
+                settings.InsetWidth = Math.Clamp(dw, 0.01, 1);
+            return settings;
+        }
+    }
+
+    internal sealed class CameraViewPanel : Panel
+    {
+        public CameraViewPanel()
+        {
+            DoubleBuffered = true;
+            ResizeRedraw = true;
+        }
+    }
+
+    public partial class MainForm
+    {
+        private sealed class CameraSlot
+        {
+            public string DeviceId;
+            public string DeviceName;
+            public Size PreferredResolution;
+            public List<Size> Resolutions = new List<Size>();
+            public CameraSession Session;
+            public Task Stopping = Task.CompletedTask;
+            public int Generation;
+            public CameraSessionState? LastState;
+            public bool IsStalled;
+            public Panel View;
+            public Label Status;
+        }
+
+        private List<CameraDevice> cameraDevices = new List<CameraDevice>();
+        private Func<CameraDevice, Size?, bool, CameraSession> cameraSessionFactory;
+        private readonly CameraSlot primarySlot = new CameraSlot();
+        private readonly CameraSlot secondarySlot = new CameraSlot();
+        private CameraLayoutMode layoutMode = CameraLayoutMode.Single;
+        private string savedPrimaryDeviceId;
+        private double insetX = 0.68;
+        private double insetY = 0.65;
+        private double insetWidth = 0.28;
+        private bool movingInset;
+        private bool resizingInset;
+        private int layoutGeneration;
+        private Point insetMouseStart;
+        private Rectangle insetStartBounds;
+
+        private int FindDeviceIndex(string id, string name)
+        {
+            return CameraDevice.FindIndex(cameraDevices, id, name);
+        }
+
+        private string GetPrimaryDeviceId()
+        {
+            if (layoutMode != CameraLayoutMode.Single)
+                return primarySlot.DeviceId;
+            return currentDeviceIndex >= 0 && currentDeviceIndex < cameraDevices.Count
+                ? cameraDevices[currentDeviceIndex].Id : savedPrimaryDeviceId;
+        }
+
+        private void InitializeDualViewer()
+        {
+            if (primarySlot.View != null)
+                return;
+
+            CreateView(primarySlot);
+            CreateView(secondarySlot);
+            videoPanel.Resize += (s, e) => ArrangeDualViews();
+            ArrangeDualViews();
+        }
+
+        private void CreateView(CameraSlot slot)
+        {
+            var view = new CameraViewPanel
+            {
+                BackColor = videoPanel.BackColor,
+                BackgroundImageLayout = ImageLayout.Zoom,
+                Visible = false
+            };
+            var status = new Label
+            {
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleCenter,
+                ForeColor = Color.White,
+                BackColor = Color.FromArgb(48, 48, 48),
+                Text = "Starting camera..."
+            };
+            slot.View = view;
+            slot.Status = status;
+            view.Controls.Add(status);
+            videoPanel.Controls.Add(view);
+
+            view.MouseDown += (s, e) => ViewMouseDown(slot, view, e);
+            status.MouseDown += (s, e) => ViewMouseDown(slot, status, e);
+            view.MouseMove += (s, e) => ViewMouseMove(slot, view, e);
+            status.MouseMove += (s, e) => ViewMouseMove(slot, status, e);
+            view.MouseUp += ViewMouseUp;
+            status.MouseUp += ViewMouseUp;
+            view.MouseCaptureChanged += (s, e) => EndInsetDrag();
+            status.MouseCaptureChanged += (s, e) => EndInsetDrag();
+            view.DoubleClick += (s, e) => ViewDoubleClick(slot);
+            status.DoubleClick += (s, e) => ViewDoubleClick(slot);
+            PaintEventHandler paintHandle = (s, e) =>
+            {
+                if (slot == secondarySlot && layoutMode == CameraLayoutMode.PictureInPicture)
+                {
+                    using (var pen = new Pen(Color.White, 2))
+                        e.Graphics.DrawRectangle(pen, 1, 1, Math.Max(0, ((Control)s).Width - 3),
+                            Math.Max(0, ((Control)s).Height - 3));
+                    e.Graphics.FillRectangle(Brushes.White, Math.Max(0, ((Control)s).Width - 12),
+                        Math.Max(0, ((Control)s).Height - 12), 10, 10);
+                }
+            };
+            view.Paint += paintHandle;
+            status.Paint += paintHandle;
+        }
+
+        private void ViewDoubleClick(CameraSlot slot)
+        {
+            if (slot == secondarySlot && layoutMode == CameraLayoutMode.PictureInPicture)
+                return;
+            VideoPanel_DoubleClick(this, EventArgs.Empty);
+        }
+
+        private void ViewMouseDown(CameraSlot slot, Control source, MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Right)
+            {
+                trayContextMenu.Show(source, e.Location);
+                return;
+            }
+            if (e.Button != MouseButtons.Left || slot != secondarySlot ||
+                layoutMode != CameraLayoutMode.PictureInPicture)
+                return;
+
+            Point location = slot.View.PointToClient(source.PointToScreen(e.Location));
+            resizingInset = location.X >= slot.View.Width - 18 && location.Y >= slot.View.Height - 18;
+            movingInset = !resizingInset;
+            insetMouseStart = videoPanel.PointToClient(source.PointToScreen(e.Location));
+            insetStartBounds = slot.View.Bounds;
+            source.Capture = true;
+        }
+
+        private void ViewMouseMove(CameraSlot slot, Control source, MouseEventArgs e)
+        {
+            if (slot != secondarySlot || (!movingInset && !resizingInset))
+                return;
+            Point point = videoPanel.PointToClient(source.PointToScreen(e.Location));
+            int dx = point.X - insetMouseStart.X;
+            int dy = point.Y - insetMouseStart.Y;
+            if (videoPanel.Width <= 0 || videoPanel.Height <= 0)
+                return;
+
+            if (movingInset)
+            {
+                insetX = (double)(insetStartBounds.X + dx) / videoPanel.Width;
+                insetY = (double)(insetStartBounds.Y + dy) / videoPanel.Height;
+            }
+            else
+            {
+                double aspect = SecondaryAspectRatio();
+                double delta = Math.Abs(dx) >= Math.Abs(dy * aspect) ? dx : dy * aspect;
+                double available = Math.Min(videoPanel.Width - insetStartBounds.X,
+                    (videoPanel.Height - insetStartBounds.Y) * aspect);
+                double minimum = Math.Min(80, available);
+                insetWidth = Math.Clamp(insetStartBounds.Width + delta, minimum, Math.Max(minimum, available))
+                    / videoPanel.Width;
+            }
+            ArrangeDualViews();
+            Rectangle bounds = secondarySlot.View.Bounds;
+            insetX = (double)bounds.X / videoPanel.Width;
+            insetY = (double)bounds.Y / videoPanel.Height;
+            insetWidth = (double)bounds.Width / videoPanel.Width;
+        }
+
+        private void ViewMouseUp(object sender, MouseEventArgs e)
+        {
+            ((Control)sender).Capture = false;
+            EndInsetDrag();
+        }
+
+        private void EndInsetDrag()
+        {
+            if (movingInset || resizingInset)
+            {
+                movingInset = false;
+                resizingInset = false;
+                SaveSettings();
+            }
+        }
+
+        private double SecondaryAspectRatio()
+        {
+            Size size = secondarySlot.Session?.Resolution ?? secondarySlot.PreferredResolution;
+            return size.Width > 0 && size.Height > 0 ? (double)size.Width / size.Height : 4.0 / 3.0;
+        }
+
+        private void ArrangeDualViews()
+        {
+            if (primarySlot.View == null || videoPanel.IsDisposed)
+                return;
+            bool dual = layoutMode != CameraLayoutMode.Single;
+            primarySlot.View.Visible = dual;
+            secondarySlot.View.Visible = dual;
+            if (!dual)
+                return;
+
+            int width = videoPanel.ClientSize.Width;
+            int height = videoPanel.ClientSize.Height;
+            if (layoutMode == CameraLayoutMode.SideBySide)
+            {
+                primarySlot.View.Bounds = new Rectangle(0, 0, width / 2, height);
+                secondarySlot.View.Bounds = new Rectangle(width / 2, 0, width - width / 2, height);
+            }
+            else if (layoutMode == CameraLayoutMode.Vertical)
+            {
+                primarySlot.View.Bounds = new Rectangle(0, 0, width, height / 2);
+                secondarySlot.View.Bounds = new Rectangle(0, height / 2, width, height - height / 2);
+            }
+            else
+            {
+                primarySlot.View.Bounds = videoPanel.ClientRectangle;
+                secondarySlot.View.Bounds = CameraLayout.Inset(videoPanel.ClientSize,
+                    insetX, insetY, insetWidth, SecondaryAspectRatio());
+                secondarySlot.View.BringToFront();
+            }
+            secondarySlot.View.Invalidate();
+        }
+
+        private void SetDualBackgroundColor(Color color)
+        {
+            if (primarySlot.View != null)
+            {
+                primarySlot.View.BackColor = color;
+                secondarySlot.View.BackColor = color;
+            }
+        }
+
+        private void AddDualViewerMenus()
+        {
+            var layout = new ToolStripMenuItem("Camera Layout");
+            AddLayoutItem(layout, "Single camera", CameraLayoutMode.Single);
+            AddLayoutItem(layout, "Side by side", CameraLayoutMode.SideBySide);
+            AddLayoutItem(layout, "Vertical stack", CameraLayoutMode.Vertical);
+            AddLayoutItem(layout, "Picture-in-picture", CameraLayoutMode.PictureInPicture);
+            trayContextMenu.Items.Add(layout);
+
+            if (layoutMode != CameraLayoutMode.Single)
+            {
+                trayContextMenu.Items.Add(CreateCameraMenu("Primary Camera", primarySlot, secondarySlot));
+                trayContextMenu.Items.Add(CreateCameraMenu("Secondary Camera", secondarySlot, primarySlot));
+                trayContextMenu.Items.Add(CreateResolutionMenu("Primary Resolution", primarySlot));
+                trayContextMenu.Items.Add(CreateResolutionMenu("Secondary Resolution", secondarySlot));
+            }
+        }
+
+        private void AddLayoutItem(ToolStripMenuItem menu, string text, CameraLayoutMode value)
+        {
+            var item = new ToolStripMenuItem(text) { Checked = layoutMode == value };
+            item.Click += async (s, e) => await SetLayoutAsync(value);
+            menu.DropDownItems.Add(item);
+        }
+
+        private ToolStripMenuItem CreateCameraMenu(string title, CameraSlot slot, CameraSlot other)
+        {
+            var menu = new ToolStripMenuItem(title);
+            if (cameraDevices.Count == 0)
+                menu.DropDownItems.Add(new ToolStripMenuItem("No cameras found") { Enabled = false });
+
+            for (int i = 0; i < cameraDevices.Count; i++)
+            {
+                CameraDevice device = cameraDevices[i];
+                int otherIndex = FindDeviceIndex(other.DeviceId, other.DeviceName);
+                string text = cameraDevices.Count(d => d.Name == device.Name) > 1
+                    ? $"{device.Name} ({i + 1})" : device.Name;
+                var item = new ToolStripMenuItem(text)
+                {
+                    Checked = string.Equals(slot.DeviceId, device.Id, StringComparison.OrdinalIgnoreCase),
+                    Enabled = otherIndex < 0 ||
+                        !string.Equals(cameraDevices[otherIndex].Id, device.Id, StringComparison.OrdinalIgnoreCase)
+                };
+                item.Click += async (s, e) =>
+                {
+                    if (!string.Equals(slot.DeviceId, device.Id, StringComparison.OrdinalIgnoreCase))
+                        slot.PreferredResolution = Size.Empty;
+                    slot.DeviceId = device.Id;
+                    slot.DeviceName = device.Name;
+                    if (slot == primarySlot)
+                    {
+                        currentDeviceIndex = FindDeviceIndex(device.Id, null);
+                        currentWebcamName = device.Name;
+                        savedPrimaryDeviceId = device.Id;
+                        UpdateWindowTitle(device.Name);
+                    }
+                    SaveSettings();
+                    UpdateTrayMenu();
+                    await RestartSlotAsync(slot);
+                };
+                menu.DropDownItems.Add(item);
+            }
+            return menu;
+        }
+
+        private ToolStripMenuItem CreateResolutionMenu(string title, CameraSlot slot)
+        {
+            var menu = new ToolStripMenuItem(title);
+            if (slot.Resolutions.Count == 0)
+                menu.DropDownItems.Add(new ToolStripMenuItem("No resolutions detected") { Enabled = false });
+            foreach (Size resolution in slot.Resolutions)
+            {
+                var item = new ToolStripMenuItem($"{resolution.Width}x{resolution.Height}")
+                {
+                    Checked = slot.Session != null && slot.Session.Resolution == resolution
+                };
+                item.Click += async (s, e) =>
+                {
+                    slot.PreferredResolution = resolution;
+                    if (slot == primarySlot)
+                        currentResolution = new OpenCvSharp.Size(resolution.Width, resolution.Height);
+                    SaveSettings();
+                    await RestartSlotAsync(slot);
+                };
+                menu.DropDownItems.Add(item);
+            }
+            menu.Enabled = isWebcamEnabled;
+            return menu;
+        }
+
+        private async Task SetLayoutAsync(CameraLayoutMode value)
+        {
+            if (isDisposing || value == layoutMode)
+                return;
+            int generation = ++layoutGeneration;
+            InitializeDualViewer();
+            bool wasSingle = layoutMode == CameraLayoutMode.Single;
+            if (wasSingle)
+            {
+                primarySlot.DeviceId = GetPrimaryDeviceId();
+                primarySlot.DeviceName = currentWebcamName;
+                primarySlot.PreferredResolution = new Size(currentResolution.Width, currentResolution.Height);
+                string name = currentWebcamName;
+                StopWebcam();
+                currentWebcamName = name;
+                if (string.IsNullOrEmpty(secondarySlot.DeviceId) && string.IsNullOrEmpty(secondarySlot.DeviceName))
+                {
+                    CameraDevice next = cameraDevices.FirstOrDefault(d => d.Id != primarySlot.DeviceId);
+                    if (next != null)
+                    {
+                        secondarySlot.DeviceId = next.Id;
+                        secondarySlot.DeviceName = next.Name;
+                    }
+                }
+            }
+            layoutMode = value;
+            if (value == CameraLayoutMode.Single)
+            {
+                savedPrimaryDeviceId = primarySlot.DeviceId;
+                currentDeviceIndex = FindDeviceIndex(primarySlot.DeviceId, primarySlot.DeviceName);
+            }
+            ArrangeDualViews();
+            SaveSettings();
+            UpdateTrayMenu();
+
+            if (value == CameraLayoutMode.Single)
+            {
+                StopSlot(primarySlot);
+                StopSlot(secondarySlot);
+                frameTimer.Stop();
+                if (isWebcamEnabled && !primarySlot.Stopping.IsCompleted)
+                    ShowStatusScreen("WAITING FOR CAMERA TO RELEASE...", Color.Navy);
+                await primarySlot.Stopping;
+                if (isDisposing || layoutMode != CameraLayoutMode.Single || generation != layoutGeneration)
+                    return;
+                currentDeviceIndex = FindDeviceIndex(primarySlot.DeviceId, primarySlot.DeviceName);
+                if (isWebcamEnabled && currentDeviceIndex >= 0)
+                {
+                    savedWidth = primarySlot.PreferredResolution.Width;
+                    savedHeight = primarySlot.PreferredResolution.Height;
+                    try { StartWebcam(currentDeviceIndex); }
+                    catch (Exception ex) { ShowDisabledScreen(); MessageBox.Show(ex.Message, "Camera Error"); }
+                }
+                else
+                {
+                    if (isWebcamEnabled)
+                        ShowStatusScreen("SELECTED CAMERA NOT FOUND", Color.DarkGray);
+                    else
+                        ShowDisabledScreen();
+                }
+            }
+            else if (wasSingle)
+            {
+                await StartDualViewerAsync();
+            }
+        }
+
+        private async Task StartDualViewerAsync()
+        {
+            InitializeDualViewer();
+            if (string.IsNullOrEmpty(primarySlot.DeviceId) && string.IsNullOrEmpty(primarySlot.DeviceName))
+            {
+                primarySlot.DeviceId = savedPrimaryDeviceId;
+                primarySlot.DeviceName = currentWebcamName;
+                primarySlot.PreferredResolution = new Size(savedWidth, savedHeight);
+            }
+            ArrangeDualViews();
+            if (isWebcamEnabled)
+            {
+                frameTimer.Start();
+                await Task.WhenAll(RestartSlotAsync(primarySlot), RestartSlotAsync(secondarySlot));
+            }
+            else
+            {
+                ShowSlotStatus(primarySlot, "Camera disabled");
+                ShowSlotStatus(secondarySlot, "Camera disabled");
+            }
+        }
+
+        private async Task RestartSlotAsync(CameraSlot slot)
+        {
+            StopSlot(slot);
+            int generation = slot.Generation;
+            slot.Resolutions.Clear();
+            ShowSlotStatus(slot, !isWebcamEnabled ? "Camera disabled" :
+                slot.Stopping.IsCompleted ? "Starting camera..." : "Waiting for the previous camera to release...");
+            if (!isWebcamEnabled || layoutMode == CameraLayoutMode.Single || isDisposing)
+                return;
+            try
+            {
+                await slot.Stopping;
+                if (isDisposing || layoutMode == CameraLayoutMode.Single || !isWebcamEnabled ||
+                    generation != slot.Generation)
+                    return;
+                ShowSlotStatus(slot, "Starting camera...");
+                int index = FindDeviceIndex(slot.DeviceId, slot.DeviceName);
+                if (index < 0)
+                {
+                    ShowSlotStatus(slot, string.IsNullOrEmpty(slot.DeviceId) && string.IsNullOrEmpty(slot.DeviceName)
+                        ? "Select a camera from the menu." : "Camera not found. Refresh or select another camera.");
+                    return;
+                }
+                CameraDevice device = cameraDevices[index];
+                CameraSlot other = slot == primarySlot ? secondarySlot : primarySlot;
+                int otherIndex = FindDeviceIndex(other.DeviceId, other.DeviceName);
+                if (otherIndex >= 0 && string.Equals(device.Id, cameraDevices[otherIndex].Id, StringComparison.OrdinalIgnoreCase))
+                {
+                    ShowSlotStatus(slot, "Select a different camera.");
+                    return;
+                }
+
+                var formats = await Task.Run(() =>
+                {
+                    if (!IsDeviceIndexCurrent(device))
+                        throw new InvalidOperationException("The camera list changed. Refresh cameras to retry.");
+                    var detected = device.UsesDirectShow
+                        ? GetSupportedVideoFormats(device.CaptureIndex) : new List<VideoFormat>();
+                    if (!IsDeviceIndexCurrent(device))
+                        throw new InvalidOperationException("The camera list changed. Refresh cameras to retry.");
+                    return detected;
+                });
+                if (isDisposing || layoutMode == CameraLayoutMode.Single || !isWebcamEnabled ||
+                    generation != slot.Generation)
+                    return;
+                int currentIndex = FindDeviceIndex(device.Id, null);
+                if (currentIndex < 0 || cameraDevices[currentIndex].CaptureIndex != device.CaptureIndex)
+                {
+                    ShowSlotStatus(slot, "Camera list changed. Refresh or select a camera to retry.");
+                    return;
+                }
+                slot.DeviceId = device.Id;
+                slot.DeviceName = device.Name;
+                if (slot == primarySlot)
+                {
+                    currentDeviceIndex = currentIndex;
+                    currentWebcamName = device.Name;
+                    savedPrimaryDeviceId = device.Id;
+                    UpdateWindowTitle(device.Name);
+                }
+                slot.Resolutions = formats.Select(f => new Size(f.Width, f.Height))
+                    .Where(r => r.Width > 0 && r.Height > 0).Distinct()
+                    .OrderBy(r => (long)r.Width * r.Height).ToList();
+                Size target = slot.PreferredResolution;
+                if (slot.Resolutions.Count > 0 && !slot.Resolutions.Contains(target))
+                    target = slot.Resolutions[0];
+                Size? requested = target.Width > 0 && target.Height > 0 ? target : null;
+                if (requested.HasValue)
+                    slot.PreferredResolution = requested.Value;
+                slot.Session = cameraSessionFactory(device, requested, slot.Resolutions.Count == 0);
+                slot.LastState = null;
+                UpdateTrayMenu();
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"Error starting camera: {ex}");
+                if (!isDisposing && generation == slot.Generation)
+                    ShowSlotStatus(slot, $"Camera error: {ex.Message}");
+            }
+        }
+
+        private static bool IsDeviceIndexCurrent(CameraDevice expected)
+        {
+            if (!expected.UsesDirectShow)
+                return true;
+            DirectShowLib.DsDevice[] devices = DirectShowLib.DsDevice.GetDevicesOfCat(
+                DirectShowLib.FilterCategory.VideoInputDevice);
+            try
+            {
+                if (expected.CaptureIndex < 0 || expected.CaptureIndex >= devices.Length)
+                    return false;
+                var actual = devices[expected.CaptureIndex];
+                var identified = new CameraDevice(actual.Name, actual.DevicePath, expected.CaptureIndex);
+                return string.Equals(expected.Id, identified.Id, StringComparison.OrdinalIgnoreCase);
+            }
+            finally
+            {
+                foreach (var device in devices)
+                    device.Dispose();
+            }
+        }
+
+        private void StopSlot(CameraSlot slot)
+        {
+            slot.Generation++;
+            if (slot.Session != null)
+            {
+                slot.Stopping = slot.Session.DisposeAsync().AsTask();
+                slot.Session = null;
+            }
+            slot.LastState = null;
+            slot.IsStalled = false;
+            ClearSlotImage(slot);
+        }
+
+        private void RenderDualViewer()
+        {
+            if (isDisposing || !isWebcamEnabled)
+                return;
+            RenderSlot(primarySlot);
+            RenderSlot(secondarySlot);
+        }
+
+        private void RenderSlot(CameraSlot slot)
+        {
+            CameraSession session = slot.Session;
+            if (session == null)
+                return;
+            CameraSessionState state = session.State;
+            if (state != slot.LastState)
+            {
+                slot.LastState = state;
+                if (state == CameraSessionState.Failed)
+                    ShowSlotStatus(slot, $"Camera error: {session.Error}\nRefresh or select a camera to retry.");
+                else if (state == CameraSessionState.Running)
+                {
+                    slot.IsStalled = false;
+                    if (slot.Resolutions.Count == 0 && session.SupportedResolutions.Count > 0)
+                        slot.Resolutions = session.SupportedResolutions.ToList();
+                    Size actual = session.Resolution;
+                    if (actual.Width > 0 && actual.Height > 0)
+                    {
+                        Size requested = slot.PreferredResolution;
+                        if (requested.Width > 0 && requested.Height > 0 &&
+                            (Math.Abs(requested.Width - actual.Width) > 5 || Math.Abs(requested.Height - actual.Height) > 5))
+                        {
+                            trayIcon.ShowBalloonTip(4000, "Camera resolution",
+                                $"{slot.DeviceName} is using {actual.Width}x{actual.Height} instead of " +
+                                $"{requested.Width}x{requested.Height}.", ToolTipIcon.Warning);
+                        }
+                        slot.PreferredResolution = actual;
+                        if (slot == primarySlot)
+                            currentResolution = new OpenCvSharp.Size(actual.Width, actual.Height);
+                        SaveSettings();
+                        ArrangeDualViews();
+                    }
+                }
+                UpdateTrayMenu();
+            }
+            if (state == CameraSessionState.Starting && session.TimeSinceLastFrame > TimeSpan.FromSeconds(5) &&
+                !slot.IsStalled)
+            {
+                slot.IsStalled = true;
+                ShowSlotStatus(slot, "Camera is taking too long to start.\nRefresh or select a camera to retry.");
+            }
+            if (state != CameraSessionState.Running)
+                return;
+            Bitmap frame = session.TakeLatestFrame();
+            if (frame == null)
+            {
+                if (session.TimeSinceLastFrame > TimeSpan.FromSeconds(5) && !slot.IsStalled)
+                {
+                    slot.IsStalled = true;
+                    ShowSlotStatus(slot, "Camera is not delivering frames.\nRefresh or select a camera to retry.");
+                }
+                return;
+            }
+            slot.IsStalled = false;
+            Image old = slot.View.BackgroundImage;
+            slot.View.BackgroundImage = frame;
+            old?.Dispose();
+            slot.Status.Visible = false;
+        }
+
+        private void ShowSlotStatus(CameraSlot slot, string text)
+        {
+            if (slot.View == null || slot.View.IsDisposed)
+                return;
+            ClearSlotImage(slot);
+            slot.Status.Text = text;
+            slot.Status.Visible = true;
+        }
+
+        private static void ClearSlotImage(CameraSlot slot)
+        {
+            if (slot.View == null || slot.View.IsDisposed)
+                return;
+            Image old = slot.View.BackgroundImage;
+            slot.View.BackgroundImage = null;
+            old?.Dispose();
+        }
+
+        private void EnableDualViewer()
+        {
+            if (isWebcamEnabled)
+                return;
+            isWebcamEnabled = true;
+            UpdateWindowTitle(primarySlot.DeviceName);
+            UpdateTrayMenu();
+            SaveSettings();
+            _ = StartDualViewerAsync();
+        }
+
+        private bool EnableSingleWhileCameraStops()
+        {
+            if (isWebcamEnabled || primarySlot.Stopping.IsCompleted)
+                return false;
+            isWebcamEnabled = true;
+            UpdateWindowTitle(currentWebcamName);
+            ShowStatusScreen("WAITING FOR CAMERA TO RELEASE...", Color.Navy);
+            UpdateTrayMenu();
+            SaveSettings();
+            return true;
+        }
+
+        private void DisableDualViewer()
+        {
+            if (!isWebcamEnabled)
+                return;
+            isWebcamEnabled = false;
+            StopSlot(primarySlot);
+            StopSlot(secondarySlot);
+            frameTimer.Stop();
+            ShowSlotStatus(primarySlot, "Camera disabled");
+            ShowSlotStatus(secondarySlot, "Camera disabled");
+            UpdateWindowTitle(primarySlot.DeviceName);
+            UpdateTrayMenu();
+            SaveSettings();
+        }
+
+        private async Task RefreshDualViewerAsync()
+        {
+            try
+            {
+                trayContextMenu.Enabled = false;
+                availableWebcams = await Task.Run(GetWebcamNames);
+                if (isDisposing || IsDisposed)
+                    return;
+                trayContextMenu.Enabled = true;
+                failedWebcamIndices.Clear();
+                if (isDisposing || layoutMode == CameraLayoutMode.Single)
+                    return;
+                currentDeviceIndex = FindDeviceIndex(primarySlot.DeviceId, primarySlot.DeviceName);
+                UpdateTrayMenu();
+                await Task.WhenAll(RestartSlotAsync(primarySlot), RestartSlotAsync(secondarySlot));
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"Error refreshing cameras: {ex}");
+                if (!isDisposing)
+                    MessageBox.Show($"Error refreshing cameras: {ex.Message}", "Camera Error",
+                        MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                if (!isDisposing) trayContextMenu.Enabled = true;
+            }
+        }
+
+        private void ShowDualDiagnostics()
+        {
+            string Describe(CameraSlot slot)
+            {
+                string state = slot.Session?.State.ToString() ?? "Not running";
+                string error = slot.Session?.Error;
+                Size resolution = slot.Session?.Resolution ?? slot.PreferredResolution;
+                return $"{slot.DeviceName ?? "(not selected)"}\r\n" +
+                    $"  State: {state}\r\n  Resolution: {resolution.Width}x{resolution.Height}\r\n" +
+                    (string.IsNullOrEmpty(error) ? "" : $"  Error: {error}\r\n");
+            }
+
+            ShowDiagnosticsDialog("=== TWO-CAMERA DIAGNOSTICS ===\r\n\r\n" +
+                $"Primary: {Describe(primarySlot)}\r\nSecondary: {Describe(secondarySlot)}\r\n" +
+                $"Available cameras: {cameraDevices.Count}\r\nLayout: {layoutMode}\r\n" +
+                $"OpenCV: {OpenCvSharp.Cv2.GetVersionString()}\r\nOS: {Environment.OSVersion}");
+            var choice = MessageBox.Show("Show detailed formats for the primary camera? Select No for the secondary camera.",
+                "Detailed Formats", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+            if (choice == DialogResult.Cancel)
+                return;
+            CameraSlot selected = choice == DialogResult.Yes ? primarySlot : secondarySlot;
+            int index = FindDeviceIndex(selected.DeviceId, selected.DeviceName);
+            if (index >= 0)
+                ShowDetailedVideoFormats(cameraDevices[index].CaptureIndex);
+            else
+                MessageBox.Show("The selected camera is not available.", "Detailed Formats",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+
+        private void DisposeDualViewer()
+        {
+            StopSlot(primarySlot);
+            StopSlot(secondarySlot);
+        }
+
+        private void LoadDualSettings(JsonElement root)
+        {
+            DualViewerSettings settings = DualViewerSettings.Read(root);
+            savedPrimaryDeviceId = settings.PrimaryDeviceId;
+            secondarySlot.DeviceId = settings.SecondaryDeviceId;
+            secondarySlot.DeviceName = settings.SecondaryName;
+            secondarySlot.PreferredResolution = settings.SecondaryResolution;
+            layoutMode = settings.Layout;
+            insetX = settings.InsetX;
+            insetY = settings.InsetY;
+            insetWidth = settings.InsetWidth;
+        }
+    }
+}

@@ -5,6 +5,8 @@ VisualStudioVersion = 17.14.36109.1 d17.14
 MinimumVisualStudioVersion = 10.0.40219.1
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "WebcamWindows", "WebcamWindows\WebcamWindows.csproj", "{69A36C28-F68B-4981-8686-6CC745116C01}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "WebcamWindows.Tests", "WebcamWindows.Tests\WebcamWindows.Tests.csproj", "{9BF3C5DE-EE5C-4C65-A14D-E2ED645FE31C}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -15,6 +17,10 @@ Global
 		{69A36C28-F68B-4981-8686-6CC745116C01}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{69A36C28-F68B-4981-8686-6CC745116C01}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{69A36C28-F68B-4981-8686-6CC745116C01}.Release|Any CPU.Build.0 = Release|Any CPU
+		{9BF3C5DE-EE5C-4C65-A14D-E2ED645FE31C}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{9BF3C5DE-EE5C-4C65-A14D-E2ED645FE31C}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{9BF3C5DE-EE5C-4C65-A14D-E2ED645FE31C}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{9BF3C5DE-EE5C-4C65-A14D-E2ED645FE31C}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

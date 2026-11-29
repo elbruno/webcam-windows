@@ -31,13 +31,17 @@ So this project is a minimal viewer that:
 ## Features
 
 - **Simple video window**
-  - Single video panel that fills the window
+  - Single-camera mode or two independent camera feeds in the same window
   - Configurable background, with no controls over the image
 
 - **Multi-camera support**
   - Enumerates all DirectShow video devices (e.g. ATEM, USB webcams, capture cards)
   - Switch cameras from the tray context menu (`Select Webcam`)
-  - Failed devices are marked as `[ERROR]` and can be refreshed
+  - Choose `Camera Layout` to view two distinct cameras side by side, stacked vertically, or in picture-in-picture
+  - In two-camera mode, select each camera and its resolution independently from the context menu
+  - Drag the picture-in-picture view to move it, or drag its bottom-right corner to resize it
+  - If a camera fails or disconnects, the other camera continues; refresh or reselect the failed camera to retry
+  - In single-camera mode, failed devices are marked as `[ERROR]` and can be refreshed
 
 - **Resolution management**
   - Uses DirectShow to discover all supported video formats/resolutions
@@ -54,6 +58,7 @@ So this project is a minimal viewer that:
   - Always-visible tray icon with context menu:
     - `Select Webcam`
     - `Resolution`
+    - `Camera Layout`, plus primary and secondary camera and resolution menus in two-camera mode
     - `Refresh Webcams`
     - `Enable / Disable Webcam`
     - `Background Color`
@@ -77,7 +82,7 @@ So this project is a minimal viewer that:
 
 - **Settings persistence**
   - Automatically saves configuration options to `WebcamWindows.json` on settings change or exit.
-  - Automatically restores last active webcam, selected resolution, background color, window modes (borderless/fullscreen), "always on top", and "minimize to tray" states on startup.
+  - Automatically restores camera selections and resolutions, layout and picture-in-picture placement, background color, window modes (borderless/fullscreen), "always on top", and "minimize to tray" states on startup.
 
 - **Diagnostics & troubleshooting**
   - Context menu item `Webcam Diagnostics` opens a dedicated diagnostics window showing OpenCV, DirectShow, and OS details, alongside active webcam status and troubleshooting advice.
@@ -95,10 +100,21 @@ So this project is a minimal viewer that:
 - **Device & format enumeration**: DirectShowLib  
 - **Target OS**: Windows (10/11 recommended)
 
+## Development
+
+Build and run the automated tests on Windows with the .NET 10 SDK:
+
+```powershell
+dotnet test WebcamWindows.sln
+```
+
+The camera session tests use simulated captures and do not access physical cameras.
+
 
 ## Limitations / Notes
 
-- **Single device at a time** – opens only one webcam concurrently.  
+- **Two-camera compatibility** – simultaneous capture depends on the camera drivers and available USB bandwidth. Some devices cannot be used together or while another application holds them.
+- **Unresponsive drivers** – a camera driver that never returns from a capture call can delay releasing that device. The other camera and the application remain responsive.
 - **No audio** – video-only viewer, no audio capture.  
 - **Not a virtual camera** – does not create a virtual webcam device; it just shows the real device in a window.  
 - **Device in use** – while this app has the webcam open, other apps may not be able to use the same device.

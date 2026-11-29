@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 
 [assembly: SupportedOSPlatform("windows")]
+[assembly: InternalsVisibleTo("WebcamWindows.Tests")]
 
 
 // General Information about an assembly is controlled through the following
