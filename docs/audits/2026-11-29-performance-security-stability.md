@@ -24,9 +24,9 @@ The UI reports when a prior native operation has remained blocked for more than 
 
 The 30 FPS default is preserved; 15/30/60 FPS choices are available and are checked against cached advertised rates when available. OpenCV receives a best-effort FPS request, but the app does not force an exact DirectShow pixel-format/frame-interval tuple. Driver-reported and measured rates are diagnostic signals, not guarantees of sensor cadence; backend diagnostics record the requested backend, which may be `ANY`. Shutdown also cannot await an indefinitely blocked native call without keeping the process alive. Version 0.6 is distributed as a self-contained Windows x64 executable. No real camera hardware, blue-screen recurrence, production-resolution memory use, or Windows driver behavior has been validated, and this work does not establish that the application caused or can prevent a kernel bugcheck.
 
-Release verification passed 49 simulated tests. The published bundle contains the .NET and Windows Desktop runtimes, and its bundled OpenCV 4.13.0 native library was loaded without opening a camera.
+Version 0.7 moves to .NET 11 with runtime async and non-composite ReadyToRun. It is not Native AOT because Windows Forms does not support the required trimming. Release verification passed 49 automated tests, both for the regular build and with the managed and native dependencies extracted from the published executable. The bundle contains the .NET and Windows Desktop runtimes; its OpenCV 4.13.0 and FFmpeg native libraries were loaded without opening a camera. Physical-camera performance and driver safety remain unverified.
 
-## Scope and verification
+## Scope and original audit verification
 
 Reviewed all application logic in [CameraSession.cs](../../WebcamWindows/CameraSession.cs), [DualCameraViewer.cs](../../WebcamWindows/DualCameraViewer.cs), [Form1.cs](../../WebcamWindows/Form1.cs), [Program.cs](../../WebcamWindows/Program.cs), and [Form1.Designer.cs](../../WebcamWindows/Form1.Designer.cs), plus assembly metadata, project configuration, legacy configuration, publish profile, README, and all three test files. Generated resource/settings plumbing is not a frame-processing implementation.
 

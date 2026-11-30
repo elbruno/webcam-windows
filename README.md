@@ -2,7 +2,7 @@
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-blue.svg)](https://microsoft.com/windows)
 [![Target Framework](https://img.shields.io/badge/.NET-11.0%20WinForms-purple.svg)](https://dotnet.microsoft.com/)
-[![Version](https://img.shields.io/badge/Version-0.6-green.svg)](https://github.com/elbruno/webcam-windows/releases/tag/v0.6)
+[![Version](https://img.shields.io/badge/Version-0.7-green.svg)](https://github.com/elbruno/webcam-windows/releases/tag/v0.7)
 [![License](https://img.shields.io/badge/License-MIT-orange.svg)](LICENSE)
 
 A tiny Windows tray application that shows one or two webcams in a clean, resizable window, including picture-in-picture.
@@ -11,6 +11,14 @@ Originally built to use the **Blackmagic ATEM Mini Pro** USB-C output (set to Mu
 ![Screenshot](assets/screenshots.png)
 
 The app is written in C# using Windows Forms, OpenCvSharp and DirectShow.
+
+## New in 0.7: optimized .NET 11 build
+
+- Uses .NET 11 runtime async and non-composite ReadyToRun compilation.
+- Includes the .NET runtime and native dependencies in one Windows x64 executable.
+- Preserves the camera safeguards, FPS controls, and settings introduced in version 0.6.
+
+ReadyToRun precompiles managed code but still uses the JIT. Native AOT is not supported by Windows Forms, and the achievable camera FPS remains dependent on hardware and drivers.
 
 ## New in 0.6: safer camera capture
 
@@ -40,15 +48,17 @@ Keep your main camera large and your second angle in a movable, resizable inset,
 
 ![Main camera with a movable second-camera inset](assets/two-cameras-picture-in-picture.png)
 
-Both layouts were tested in version 0.5 with a Sony ZV-E10 and a USB Camera. Version 0.6 has simulated test coverage but still needs a physical-camera retest.
+Both layouts were tested in version 0.5 with a Sony ZV-E10 and a USB Camera. Versions 0.6 and 0.7 have simulated test coverage but still need a physical-camera retest.
 
 ## Download and run
 
-Download [WebcamWindows.exe from release 0.6](https://github.com/elbruno/webcam-windows/releases/download/v0.6/WebcamWindows.exe), copy it to a writable folder, and run it on Windows x64.
+Download [WebcamWindows.exe from release 0.7](https://github.com/elbruno/webcam-windows/releases/download/v0.7/WebcamWindows.exe), copy it to a writable folder, and run it on Windows x64.
 
-Release 0.6 was built with .NET 10. The current source and the development build instructions below use .NET 11.
+Version 0.7 requires an x86-64-v2 CPU, including SSE4.2 and POPCNT. The previous [.NET 10 release, version 0.6](https://github.com/elbruno/webcam-windows/releases/tag/v0.6), remains available.
 
 The executable includes the .NET runtime and native application dependencies. Native files are extracted to the user's temporary directory when needed. Settings are saved next to the executable as `WebcamWindows.json`.
+
+When updating an existing installation, back up and keep its `WebcamWindows.json`, and replace only `WebcamWindows.exe`. The PDB file is optional.
 
 Right-click the video area or tray icon to select `Camera Mode`. For two cameras, choose `Primary Camera`, `Secondary Camera`, and `Camera Layout`. In picture-in-picture mode, drag the inset to move it or its bottom-right corner to resize it.
 
@@ -162,10 +172,10 @@ Create the self-contained Windows x64 executable:
 dotnet publish .\WebcamWindows\WebcamWindows.csproj -c Release -r win-x64 --self-contained true `
   -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
   -p:PublishReadyToRun=true -p:PublishReadyToRunComposite=false `
-  -o .\publish\WebcamViewer-net11
+  -o .\publish\WebcamViewer-0.7
 ```
 
-Copy `publish\WebcamViewer-net11\WebcamWindows.exe` to a writable folder. Build outputs and local camera settings are not committed to Git. The existing release asset remains the .NET 10 build of version 0.6.
+Copy `publish\WebcamViewer-0.7\WebcamWindows.exe` to a writable folder. Build outputs and local camera settings are not committed to Git; the executable is provided as a release asset.
 
 ## Limitations / Notes
 

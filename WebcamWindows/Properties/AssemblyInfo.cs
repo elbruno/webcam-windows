@@ -41,6 +41,6 @@ namespace WebcamWindows
 {
     internal static class AppVersion
     {
-        internal const string Value = "0.6.0.0";
+        internal const string Value = "0.7.0.0";
     }
 }
