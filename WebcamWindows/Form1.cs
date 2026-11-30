@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.IO;
 using System.Linq;
+using System.Diagnostics;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using System.Runtime.InteropServices;
@@ -32,9 +34,11 @@ namespace WebcamWindows
     {
 
         private static readonly string version = typeof(MainForm).Assembly.GetName().Version.ToString(2);
+        private static readonly JsonSerializerOptions SettingsJsonOptions = new JsonSerializerOptions { WriteIndented = true };
+        private readonly Font menuBaseFont = new Font("Segoe UI", 9F, FontStyle.Regular);
+        private readonly Font menuBoldFont = new Font("Segoe UI", 9F, FontStyle.Bold);
 
         // Core components
-        private VideoCapture videoCapture;
         private int consecutiveReadFailures;
         private Timer frameTimer;
         private Timer clockTimer;
@@ -61,7 +65,6 @@ namespace WebcamWindows
         
         // Application state
         private bool isDisposing = false;
-        private readonly object lockObject = new object();
         private bool minimizeToTrayEnabled = false;
         private bool isLoadingSettings;
         private readonly string settingsFilePath;
@@ -77,7 +80,7 @@ namespace WebcamWindows
             InitializeComponent();
             cameraSessionFactory = (device, resolution, useFallback) => new CameraSession(
                 device.CaptureIndex, resolution, device.UsesDirectShow ? VideoCaptureAPIs.DSHOW : VideoCaptureAPIs.ANY,
-                useFallback);
+                useFallback, captureFrameRate);
             
             // Store original window properties
             this.originalBorderStyle = this.FormBorderStyle;
@@ -234,21 +237,18 @@ namespace WebcamWindows
             for (int i = 0; i < 6; i++)
             {
                 VideoCapture testCapture = null;
+                IDisposable lease = null;
+                string deviceId = $"opencv:{i}";
                 try
                 {
+                    using var leaseTimeout = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(5));
+                    lease = cameraDeviceLeases.AcquireAsync(deviceId, leaseTimeout.Token)
+                        .AsTask().GetAwaiter().GetResult();
                     testCapture = new VideoCapture(i);
-                    System.Threading.Thread.Sleep(100);
-                    
                     if (testCapture.IsOpened())
                     {
-                        using (var testFrame = new Mat())
-                        {
-                            if (testCapture.Read(testFrame) && !testFrame.Empty())
-                            {
-                                webcams.Add($"Webcam {i}");
-                                devices.Add(new CameraDevice($"Webcam {i}", $"opencv:{i}", i, false));
-                            }
-                        }
+                        webcams.Add($"Webcam {i}");
+                        devices.Add(new CameraDevice($"Webcam {i}", deviceId, i, false));
                     }
                 }
                 catch (Exception ex)
@@ -258,12 +258,11 @@ namespace WebcamWindows
                 }
                 finally
                 {
-                    try
-                    {
-                        testCapture?.Release();
-                        testCapture?.Dispose();
-                    }
-                    catch { }
+                    try { testCapture?.Release(); }
+                    catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"Unable to release fallback camera {i}: {ex.Message}"); }
+                    try { testCapture?.Dispose(); }
+                    catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"Unable to dispose fallback camera {i}: {ex.Message}"); }
+                    lease?.Dispose();
                 }
             }
             
@@ -289,6 +288,7 @@ namespace WebcamWindows
                 IGraphBuilder graphBuilder = null;
                 ICaptureGraphBuilder2 captureGraphBuilder = null;
                 IBaseFilter sourceFilter = null;
+                IPin outputPin = null;
                 
                 try
                 {
@@ -307,7 +307,6 @@ namespace WebcamWindows
                     hr = graphBuilder.AddFilter(sourceFilter, "Video Source");
                     DsError.ThrowExceptionForHR(hr);
                     
-                    IPin outputPin = null;
                     hr = captureGraphBuilder.FindPin(sourceFilter, PinDirection.Output, PinCategory.Capture, MediaType.Video, false, 0, out outputPin);
                     
                     if (hr != 0 || outputPin == null)
@@ -318,12 +317,13 @@ namespace WebcamWindows
                     if (outputPin != null)
                     {
                         IAMStreamConfig streamConfig = null;
+                        bool ownsStreamConfigReference = false;
                         try
                         {
                             streamConfig = outputPin as IAMStreamConfig;
                             if (streamConfig == null)
                             {
-                                IntPtr streamConfigPtr;
+                                IntPtr streamConfigPtr = IntPtr.Zero;
                                 Guid streamConfigGuid = typeof(IAMStreamConfig).GUID;
                                 IntPtr pinUnknown = Marshal.GetIUnknownForObject(outputPin);
                                 try
@@ -336,8 +336,15 @@ namespace WebcamWindows
                                 }
                                 if (hr == 0 && streamConfigPtr != IntPtr.Zero)
                                 {
-                                    streamConfig = (IAMStreamConfig)Marshal.GetObjectForIUnknown(streamConfigPtr);
-                                    Marshal.Release(streamConfigPtr);
+                                    try
+                                    {
+                                        streamConfig = (IAMStreamConfig)Marshal.GetObjectForIUnknown(streamConfigPtr);
+                                        ownsStreamConfigReference = true;
+                                    }
+                                    finally
+                                    {
+                                        Marshal.Release(streamConfigPtr);
+                                    }
                                 }
                             }
                             
@@ -346,70 +353,34 @@ namespace WebcamWindows
                                 int count, size;
                                 hr = streamConfig.GetNumberOfCapabilities(out count, out size);
                                 
-                                if (hr == 0)
+                                if (hr == 0 && count >= 0 && count <= 1024 &&
+                                    size >= Marshal.SizeOf(typeof(VideoStreamConfigCaps)) && size <= 64 * 1024)
                                 {
                                     for (int i = 0; i < count; i++)
                                     {
+                                        IntPtr capsPtr = IntPtr.Zero;
+                                        AMMediaType mediaType = null;
                                         try
                                         {
-                                            AMMediaType mediaType = null;
-                                            IntPtr capsPtr = Marshal.AllocHGlobal(size);
-                                            
-                                            try
+                                            capsPtr = Marshal.AllocHGlobal(size);
+                                            hr = streamConfig.GetStreamCaps(i, out mediaType, capsPtr);
+                                            if (hr == 0 && mediaType != null && mediaType.majorType == MediaType.Video)
                                             {
-                                                hr = streamConfig.GetStreamCaps(i, out mediaType, capsPtr);
-                                                
-                                                if (hr == 0 && mediaType != null && mediaType.majorType == MediaType.Video)
-                                                {
-                                                    if (mediaType.formatType == DirectShowLib.FormatType.VideoInfo)
-                                                    {
-                                                        var videoInfo = (VideoInfoHeader)Marshal.PtrToStructure(mediaType.formatPtr, typeof(VideoInfoHeader));
-                                                        
-                                                        var format = new VideoFormat
-                                                        {
-                                                            Width = videoInfo.BmiHeader.Width,
-                                                            Height = Math.Abs(videoInfo.BmiHeader.Height),
-                                                            PixelFormat = GetPixelFormatName(mediaType.subType),
-                                                            FrameRate = videoInfo.AvgTimePerFrame > 0 ? 10000000.0 / videoInfo.AvgTimePerFrame : 0
-                                                        };
-                                                        
-                                                        if (format.Width > 0 && format.Height > 0)
-                                                        {
-                                                            formats.Add(format);
-                                                        }
-                                                    }
-                                                    else if (mediaType.formatType == DirectShowLib.FormatType.VideoInfo2)
-                                                    {
-                                                        var videoInfo2 = (VideoInfoHeader2)Marshal.PtrToStructure(mediaType.formatPtr, typeof(VideoInfoHeader2));
-                                                        
-                                                        var format = new VideoFormat
-                                                        {
-                                                            Width = videoInfo2.BmiHeader.Width,
-                                                            Height = Math.Abs(videoInfo2.BmiHeader.Height),
-                                                            PixelFormat = GetPixelFormatName(mediaType.subType),
-                                                            FrameRate = videoInfo2.AvgTimePerFrame > 0 ? 10000000.0 / videoInfo2.AvgTimePerFrame : 0
-                                                        };
-                                                        
-                                                        if (format.Width > 0 && format.Height > 0)
-                                                        {
-                                                            formats.Add(format);
-                                                        }
-                                                    }
-                                                }
-                                                
-                                                if (mediaType != null)
-                                                {
-                                                    DsUtils.FreeAMMediaType(mediaType);
-                                                }
-                                            }
-                                            finally
-                                            {
-                                                Marshal.FreeHGlobal(capsPtr);
+                                                VideoFormat? format = TryReadVideoFormat(mediaType);
+                                                if (format.HasValue)
+                                                    formats.Add(format.Value);
                                             }
                                         }
                                         catch (Exception ex)
                                         {
                                             System.Diagnostics.Debug.WriteLine($"Error processing capability {i}: {ex.Message}");
+                                        }
+                                        finally
+                                        {
+                                            if (mediaType != null)
+                                                DsUtils.FreeAMMediaType(mediaType);
+                                            if (capsPtr != IntPtr.Zero)
+                                                Marshal.FreeHGlobal(capsPtr);
                                         }
                                     }
                                 }
@@ -417,20 +388,21 @@ namespace WebcamWindows
                         }
                         finally
                         {
-                            if (streamConfig != null)
-                            {
+                            if (ownsStreamConfigReference && streamConfig != null && Marshal.IsComObject(streamConfig))
                                 Marshal.ReleaseComObject(streamConfig);
-                            }
                         }
-                        
-                        Marshal.ReleaseComObject(outputPin);
                     }
                 }
                 finally
                 {
-                    if (sourceFilter != null) Marshal.ReleaseComObject(sourceFilter);
-                    if (captureGraphBuilder != null) Marshal.ReleaseComObject(captureGraphBuilder);
-                    if (graphBuilder != null) Marshal.ReleaseComObject(graphBuilder);
+                    if (outputPin != null && Marshal.IsComObject(outputPin))
+                        Marshal.ReleaseComObject(outputPin);
+                    if (sourceFilter != null && Marshal.IsComObject(sourceFilter))
+                        Marshal.ReleaseComObject(sourceFilter);
+                    if (captureGraphBuilder != null && Marshal.IsComObject(captureGraphBuilder))
+                        Marshal.ReleaseComObject(captureGraphBuilder);
+                    if (graphBuilder != null && Marshal.IsComObject(graphBuilder))
+                        Marshal.ReleaseComObject(graphBuilder);
                 }
             }
             catch (Exception ex)
@@ -446,7 +418,48 @@ namespace WebcamWindows
             return formats;
         }
 
-        private string GetPixelFormatName(Guid subType)
+        internal static VideoFormat? TryReadVideoFormat(AMMediaType mediaType)
+        {
+            if (mediaType.formatPtr == IntPtr.Zero || mediaType.formatSize <= 0)
+                return null;
+
+            BitmapInfoHeader bitmapHeader;
+            long averageFrameTime;
+            if (mediaType.formatType == DirectShowLib.FormatType.VideoInfo)
+            {
+                if (mediaType.formatSize < Marshal.SizeOf(typeof(VideoInfoHeader)))
+                    return null;
+                var videoInfo = Marshal.PtrToStructure<VideoInfoHeader>(mediaType.formatPtr);
+                bitmapHeader = videoInfo.BmiHeader;
+                averageFrameTime = videoInfo.AvgTimePerFrame;
+            }
+            else if (mediaType.formatType == DirectShowLib.FormatType.VideoInfo2)
+            {
+                if (mediaType.formatSize < Marshal.SizeOf(typeof(VideoInfoHeader2)))
+                    return null;
+                var videoInfo = Marshal.PtrToStructure<VideoInfoHeader2>(mediaType.formatPtr);
+                bitmapHeader = videoInfo.BmiHeader;
+                averageFrameTime = videoInfo.AvgTimePerFrame;
+            }
+            else
+                return null;
+
+            long height = Math.Abs((long)bitmapHeader.Height);
+            if (bitmapHeader.Width <= 0 || height <= 0 ||
+                bitmapHeader.Width > 16384 || height > 16384 ||
+                (long)bitmapHeader.Width * height > 100_000_000)
+                return null;
+
+            return new VideoFormat
+            {
+                Width = bitmapHeader.Width,
+                Height = (int)height,
+                PixelFormat = GetPixelFormatName(mediaType.subType),
+                FrameRate = averageFrameTime > 0 ? 10000000.0 / averageFrameTime : 0
+            };
+        }
+
+        private static string GetPixelFormatName(Guid subType)
         {
             if (subType == MediaSubType.RGB24) return "RGB24";
             if (subType == MediaSubType.RGB32) return "RGB32";
@@ -469,250 +482,37 @@ namespace WebcamWindows
             }
         }
 
-        private List<Size> GetSupportedResolutions(VideoCapture capture)
-        {
-            var resolutions = new HashSet<Size>();
-            
-            if (capture == null || currentDeviceIndex < 0 || currentDeviceIndex >= availableWebcams.Count)
-                return new List<Size>();
-
-            try
-            {
-                var formats = GetSupportedVideoFormats(cameraDevices[currentDeviceIndex].CaptureIndex);
-                
-                if (formats.Count > 0)
-                {
-                    foreach (var format in formats)
-                    {
-                        if (format.Width > 0 && format.Height > 0)
-                        {
-                            resolutions.Add(new Size(format.Width, format.Height));
-                        }
-                    }
-                    
-                    System.Diagnostics.Debug.WriteLine($"Found {formats.Count} video formats, {resolutions.Count} unique resolutions via DirectShow");
-                }
-                else
-                {
-                    System.Diagnostics.Debug.WriteLine("DirectShow format detection failed, using fallback method");
-                    return GetSupportedResolutionsFallback(capture);
-                }
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"Error getting DirectShow formats: {ex.Message}");
-                return GetSupportedResolutionsFallback(capture);
-            }
-
-            var sortedResolutions = resolutions.ToList();
-            sortedResolutions.Sort((a, b) => 
-            {
-                int areaA = a.Width * a.Height;
-                int areaB = b.Width * b.Height;
-                return areaB.CompareTo(areaA);
-            });
-            
-            return sortedResolutions;
-        }
-
-        private List<Size> GetSupportedResolutionsFallback(VideoCapture capture)
-        {
-            return OpenCvCameraCapture.GetFallbackResolutions(capture)
-                .Select(r => new Size(r.Width, r.Height)).ToList();
-        }
-
         // WEBCAM CONTROL
         private bool StartWebcam(int deviceIndex)
         {
-            if (isDisposing) return false;
-            
-            try
-            {
-                lock (lockObject)
-                {
-                    StopWebcam();
-                    
-                    if (deviceIndex >= 0 && deviceIndex < availableWebcams.Count)
-                    {
-                        currentDeviceIndex = deviceIndex;
-                        
-                        videoCapture = new VideoCapture(cameraDevices[deviceIndex].CaptureIndex);
-                        
-                        if (!videoCapture.IsOpened())
-                        {
-                            throw new Exception("Failed to open webcam.");
-                        }
-                        
-                        try
-                        {
-                            videoCapture.Set(VideoCaptureProperties.FrameWidth, 640);
-                            videoCapture.Set(VideoCaptureProperties.FrameHeight, 480);
-                            videoCapture.Set(VideoCaptureProperties.Fps, 30);
-                        }
-                        catch (Exception ex)
-                        {
-                            System.Diagnostics.Debug.WriteLine($"Could not set initial video properties: {ex.Message}");
-                        }
+            if (isDisposing || deviceIndex < 0 || deviceIndex >= cameraDevices.Count)
+                return false;
 
-                        using (var testFrame = new Mat())
-                        {
-                            if (!videoCapture.Read(testFrame) || testFrame.Empty())
-                            {
-                                throw new Exception("Webcam opened but cannot read frames.");
-                            }
-                        }
-
-                        supportedResolutions.Clear();
-                        
-                        // Get supported resolutions and automatically select the smallest one
-                        try
-                        {
-                            ShowSwitchingScreen("DETECTING RESOLUTIONS...");
-                            supportedResolutions = GetSupportedResolutions(videoCapture);
-                            
-                            if (supportedResolutions.Count > 0)
-                            {
-                                Size targetResolution;
-                                if (savedWidth > 0 && savedHeight > 0 && supportedResolutions.Any(r => r.Width == savedWidth && r.Height == savedHeight))
-                                {
-                                    targetResolution = new Size(savedWidth, savedHeight);
-                                    System.Diagnostics.Debug.WriteLine($"Selected saved resolution: {savedWidth}x{savedHeight}");
-                                }
-                                else
-                                {
-                                    targetResolution = supportedResolutions
-                                        .OrderBy(r => r.Width * r.Height)
-                                        .First();
-                                    System.Diagnostics.Debug.WriteLine($"Auto-selected smallest resolution: {targetResolution.Width}x{targetResolution.Height}");
-                                }
-                                
-                                videoCapture.Set(VideoCaptureProperties.FrameWidth, targetResolution.Width);
-                                videoCapture.Set(VideoCaptureProperties.FrameHeight, targetResolution.Height);
-                                
-                                System.Threading.Thread.Sleep(100);
-                                
-                                var actualWidth = (int)videoCapture.Get(VideoCaptureProperties.FrameWidth);
-                                var actualHeight = (int)videoCapture.Get(VideoCaptureProperties.FrameHeight);
-                                currentResolution = new Size(actualWidth, actualHeight);
-                            }
-                            else
-                            {
-                                var width = (int)videoCapture.Get(VideoCaptureProperties.FrameWidth);
-                                var height = (int)videoCapture.Get(VideoCaptureProperties.FrameHeight);
-                                currentResolution = new Size(width, height);
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            System.Diagnostics.Debug.WriteLine($"Error setting resolution: {ex.Message}");
-                            var width = (int)videoCapture.Get(VideoCaptureProperties.FrameWidth);
-                            var height = (int)videoCapture.Get(VideoCaptureProperties.FrameHeight);
-                            currentResolution = new Size(width, height);
-                        }
-
-                        VerifyCaptureFrames(videoCapture);
-
-                        // If we get here, webcam started successfully - remove from failed list
-                        failedWebcamIndices.Remove(deviceIndex);
-                        
-                        UpdateWindowTitle(availableWebcams[deviceIndex]);
-                        UpdateTrayMenu();
-                        ClearDisabledScreen();
-                        consecutiveReadFailures = 0;
-                        frameTimer.Start();
-                        SaveSettings();
-                        
-                        System.Diagnostics.Debug.WriteLine($"Started webcam {deviceIndex}: {availableWebcams[deviceIndex]} at {currentResolution.Width}x{currentResolution.Height}");
-                        
-                        return true;
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"Error starting webcam: {ex.Message}");
-                
-                // Mark this webcam as failed
-                failedWebcamIndices.Add(deviceIndex);
-                
-                try
-                {
-                    videoCapture?.Release();
-                    videoCapture?.Dispose();
-                    videoCapture = null;
-                }
-                catch { }
-                
-                throw new Exception($"Failed to start webcam '{availableWebcams[deviceIndex]}': {ex.Message} {OpenCvCameraCapture.CameraHelp}", ex);
-            }
-            
-            return false;
+            currentDeviceIndex = deviceIndex;
+            CameraDevice device = cameraDevices[deviceIndex];
+            primarySlot.DeviceId = device.Id;
+            primarySlot.DeviceName = device.Name;
+            primarySlot.PreferredResolution = savedWidth > 0 && savedHeight > 0
+                ? new System.Drawing.Size(savedWidth, savedHeight)
+                : new System.Drawing.Size(currentResolution.Width, currentResolution.Height);
+            currentWebcamName = device.Name;
+            failedWebcamIndices.Remove(deviceIndex);
+            consecutiveReadFailures = 0;
+            supportedResolutions.Clear();
+            ShowSwitchingScreen("STARTING CAMERA...");
+            UpdateWindowTitle(device.Name);
+            frameTimer.Start();
+            _ = RestartSlotAsync(primarySlot);
+            SaveSettings();
+            return true;
         }
 
         private void StopWebcam()
         {
-            try
-            {
-                lock (lockObject)
-                {
-                    frameTimer?.Stop();
-                    
-                    if (videoCapture != null)
-                    {
-                        try
-                        {
-                            if (videoCapture.IsOpened())
-                            {
-                                videoCapture.Release();
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            System.Diagnostics.Debug.WriteLine($"Error releasing video capture: {ex.Message}");
-                        }
-                        
-                        try
-                        {
-                            videoCapture.Dispose();
-                        }
-                        catch (Exception ex)
-                        {
-                            System.Diagnostics.Debug.WriteLine($"Error disposing video capture: {ex.Message}");
-                        }
-                        
-                        videoCapture = null;
-                    }
-                    
-                    if (!isDisposing && videoPanel != null && !videoPanel.IsDisposed)
-                    {
-                        if (videoPanel.InvokeRequired)
-                        {
-                            try
-                            {
-                                videoPanel.Invoke(new Action(() => ClearVideoPanel()));
-                            }
-                            catch (ObjectDisposedException)
-                            {
-                                // Form is being disposed, ignore
-                            }
-                        }
-                        else
-                        {
-                            ClearVideoPanel();
-                        }
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"Error stopping webcam: {ex.Message}");
-            }
-
+            frameTimer?.Stop();
+            StopSlot(primarySlot);
             if (!isDisposing)
-            {
-                currentWebcamName = "";
-                UpdateWindowTitle("");
-            }
+                ClearVideoPanel();
         }
 
         // VIDEO DISPLAY
@@ -723,32 +523,10 @@ namespace WebcamWindows
                 RenderDualViewer();
                 return;
             }
-            if (isDisposing || videoCapture == null || !isWebcamEnabled) 
+            if (isDisposing || !isWebcamEnabled)
                 return;
-            
-            bool receivedFrame = false;
-            try
-            {
-                lock (lockObject)
-                {
-                    if (videoCapture != null && videoCapture.IsOpened())
-                    {
-                        using (var frame = new Mat())
-                        {
-                            if (videoCapture.Read(frame) && !frame.Empty())
-                            {
-                                DisplayFrame(frame);
-                                receivedFrame = true;
-                            }
-                        }
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"Frame capture error: {ex.Message}");
-            }
-            HandleSingleCameraReadResult(receivedFrame);
+
+            RenderSlot(primarySlot);
         }
 
         private void HandleSingleCameraReadResult(bool receivedFrame)
@@ -764,43 +542,6 @@ namespace WebcamWindows
                 UpdateWindowTitle(cameraName);
                 UpdateTrayMenu();
                 ShowStatusScreen("CAMERA STOPPED DELIVERING FRAMES\nCheck camera permissions and connections.\nClose other apps using the camera.\nUse Refresh Webcams to retry.", Color.DarkRed);
-            }
-        }
-
-        private void DisplayFrame(Mat frame)
-        {
-            if (isDisposing || frame == null || frame.Empty()) 
-                return;
-            
-            try
-            {
-                if (videoPanel != null && !videoPanel.IsDisposed)
-                {
-                    if (videoPanel.InvokeRequired)
-                    {
-                        try
-                        {
-                            videoPanel.BeginInvoke(new Action(() => DisplayFrame(frame)));
-                        }
-                        catch (ObjectDisposedException)
-                        {
-                            // Form is being disposed, ignore
-                        }
-                        return;
-                    }
-                    
-                    using (var bitmap = BitmapConverter.ToBitmap(frame))
-                    {
-                        var oldImage = videoPanel.BackgroundImage;
-                        videoPanel.BackgroundImage = new Bitmap(bitmap);
-                        videoPanel.BackgroundImageLayout = ImageLayout.Zoom;
-                        oldImage?.Dispose();
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"Display frame error: {ex.Message}");
             }
         }
 
@@ -1022,18 +763,15 @@ namespace WebcamWindows
             
             try
             {
-                trayContextMenu.Items.Clear();
+                while (trayContextMenu.Items.Count > 0)
+                    trayContextMenu.Items[0].Dispose();
                 
                 trayContextMenu.ImageScalingSize = new System.Drawing.Size(16, 16);
-                
-                Font baseFont = new Font("Segoe UI", 9F, FontStyle.Regular);
-                Font boldFont = new Font("Segoe UI", 9F, FontStyle.Bold);
-                
-                trayContextMenu.Font = baseFont;
+                trayContextMenu.Font = menuBaseFont;
 
                 // Webcam selection submenu
                 ToolStripMenuItem webcamMenu = new ToolStripMenuItem("Select Webcam");
-                webcamMenu.Font = baseFont;
+                webcamMenu.Font = menuBaseFont;
                 
                 if (availableWebcams != null && availableWebcams.Count > 0)
                 {
@@ -1041,7 +779,7 @@ namespace WebcamWindows
                     {
                         ToolStripMenuItem webcamItem = new ToolStripMenuItem();
                         
-                        bool isCurrentWebcam = (i == currentDeviceIndex && videoCapture != null && !isDisposing);
+                        bool isCurrentWebcam = (i == currentDeviceIndex && primarySlot.Session != null && !isDisposing);
                         bool isFailed = failedWebcamIndices.Contains(i);
                         
                         string webcamName = availableWebcams[i];
@@ -1054,12 +792,12 @@ namespace WebcamWindows
                         if (isCurrentWebcam)
                         {
                             webcamItem.Text = "✓ " + webcamName;
-                            webcamItem.Font = boldFont;
+                            webcamItem.Font = menuBoldFont;
                         }
                         else
                         {
                             webcamItem.Text = "    " + webcamName;
-                            webcamItem.Font = baseFont;
+                            webcamItem.Font = menuBaseFont;
                         }
                         
                         if (isFailed)
@@ -1076,7 +814,7 @@ namespace WebcamWindows
                 {
                     ToolStripMenuItem noWebcamItem = new ToolStripMenuItem("No webcams found");
                     noWebcamItem.Enabled = false;
-                    noWebcamItem.Font = baseFont;
+                    noWebcamItem.Font = menuBaseFont;
                     webcamMenu.DropDownItems.Add(noWebcamItem);
                 }
                 
@@ -1085,8 +823,8 @@ namespace WebcamWindows
 
                 // Resolution submenu
                 ToolStripMenuItem resolutionMenu = new ToolStripMenuItem("Resolution");
-                resolutionMenu.Font = baseFont;
-                if (videoCapture == null || !isWebcamEnabled)
+                resolutionMenu.Font = menuBaseFont;
+                if (primarySlot.Session == null || primarySlot.Session.State != CameraSessionState.Running || !isWebcamEnabled)
                 {
                     resolutionMenu.Enabled = false;
                 }
@@ -1100,7 +838,7 @@ namespace WebcamWindows
                 
                 // Refresh webcams
                 ToolStripMenuItem refreshItem = new ToolStripMenuItem("Refresh Webcams");
-                refreshItem.Font = baseFont;
+                refreshItem.Font = menuBaseFont;
                 refreshItem.Click += RefreshMenuItem_Click;
                 trayContextMenu.Items.Add(refreshItem);
 
@@ -1108,7 +846,7 @@ namespace WebcamWindows
 
                 // Enable/Disable webcam
                 ToolStripMenuItem enableDisableItem = new ToolStripMenuItem(isWebcamEnabled ? "Disable Webcam" : "Enable Webcam");
-                enableDisableItem.Font = baseFont;
+                enableDisableItem.Font = menuBaseFont;
                 enableDisableItem.Click += EnableDisableMenuItem_Click;
                 trayContextMenu.Items.Add(enableDisableItem);
 
@@ -1138,12 +876,12 @@ namespace WebcamWindows
                 if (isFullScreen)
                 {
                     fullScreenItem.Text = "✓ Full Screen";
-                    fullScreenItem.Font = boldFont;
+                    fullScreenItem.Font = menuBoldFont;
                 }
                 else
                 {
                     fullScreenItem.Text = "    Full Screen";
-                    fullScreenItem.Font = baseFont;
+                    fullScreenItem.Font = menuBaseFont;
                 }
                 fullScreenItem.Click += FullScreenMenuItem_Click;
                 trayContextMenu.Items.Add(fullScreenItem);
@@ -1153,12 +891,12 @@ namespace WebcamWindows
                 if (this.TopMost)
                 {
                     alwaysOnTopItem.Text = "✓ Always on Top";
-                    alwaysOnTopItem.Font = boldFont;
+                    alwaysOnTopItem.Font = menuBoldFont;
                 }
                 else
                 {
                     alwaysOnTopItem.Text = "    Always on Top";
-                    alwaysOnTopItem.Font = baseFont;
+                    alwaysOnTopItem.Font = menuBaseFont;
                 }
                 alwaysOnTopItem.Click += AlwaysOnTopMenuItem_Click;
                 trayContextMenu.Items.Add(alwaysOnTopItem);
@@ -1168,12 +906,12 @@ namespace WebcamWindows
                 if (minimizeToTrayEnabled)
                 {
                     minimizeToTrayItem.Text = "✓ Minimize to Tray";
-                    minimizeToTrayItem.Font = boldFont;
+                    minimizeToTrayItem.Font = menuBoldFont;
                 }
                 else
                 {
                     minimizeToTrayItem.Text = "    Minimize to tray";
-                    minimizeToTrayItem.Font = baseFont;
+                    minimizeToTrayItem.Font = menuBaseFont;
                 }
                 minimizeToTrayItem.Click += MinimizeToTrayMenuItem_Click;
                 trayContextMenu.Items.Add(minimizeToTrayItem);
@@ -1182,7 +920,7 @@ namespace WebcamWindows
 
                 // Diagnostics
                 ToolStripMenuItem diagnosticsItem = new ToolStripMenuItem("Webcam Diagnostics");
-                diagnosticsItem.Font = baseFont;
+                diagnosticsItem.Font = menuBaseFont;
                 diagnosticsItem.Click += DiagnosticsMenuItem_Click;
                 trayContextMenu.Items.Add(diagnosticsItem);
 
@@ -1190,7 +928,7 @@ namespace WebcamWindows
 
                 // Exit
                 ToolStripMenuItem exitItem = new ToolStripMenuItem("Exit");
-                exitItem.Font = baseFont;
+                exitItem.Font = menuBaseFont;
                 exitItem.Click += ExitMenuItem_Click;
                 trayContextMenu.Items.Add(exitItem);
             }
@@ -1210,51 +948,32 @@ namespace WebcamWindows
 
         private void AddResolutionsToMenu(ToolStripMenuItem parentMenu)
         {
-            parentMenu.DropDownItems.Clear();
+            while (parentMenu.DropDownItems.Count > 0)
+                parentMenu.DropDownItems[0].Dispose();
             
-            Font baseFont = new Font("Segoe UI", 9F, FontStyle.Regular);
-            Font boldFont = new Font("Segoe UI", 9F, FontStyle.Bold);
-            
-            if (videoCapture == null || !videoCapture.IsOpened() || !isWebcamEnabled)
+            if (primarySlot.Session == null || primarySlot.Session.State != CameraSessionState.Running || !isWebcamEnabled)
             {
                 ToolStripMenuItem disabledItem = new ToolStripMenuItem("Webcam not active");
                 disabledItem.Enabled = false;
-                disabledItem.Font = baseFont;
+                disabledItem.Font = menuBaseFont;
                 parentMenu.DropDownItems.Add(disabledItem);
                 return;
             }
             
             if (supportedResolutions.Count == 0)
             {
-                try
-                {
-                    ShowSwitchingScreen("DETECTING RESOLUTIONS...");
-                    supportedResolutions = GetSupportedResolutions(videoCapture);
-                    ClearDisabledScreen();
-                }
-                catch (Exception ex)
-                {
-                    System.Diagnostics.Debug.WriteLine($"Error getting resolutions: {ex.Message}");
-                    ToolStripMenuItem errorItem = new ToolStripMenuItem("Error detecting resolutions");
-                    errorItem.Enabled = false;
-                    errorItem.Font = baseFont;
-                    parentMenu.DropDownItems.Add(errorItem);
-                    return;
-                }
-            }
-            
-            if (supportedResolutions.Count == 0)
-            {
                 ToolStripMenuItem noResItem = new ToolStripMenuItem("No resolutions detected");
                 noResItem.Enabled = false;
-                noResItem.Font = baseFont;
+                noResItem.Font = menuBaseFont;
                 parentMenu.DropDownItems.Add(noResItem);
                 return;
             }
             
-            var currentWidth = (int)videoCapture.Get(VideoCaptureProperties.FrameWidth);
-            var currentHeight = (int)videoCapture.Get(VideoCaptureProperties.FrameHeight);
-            currentResolution = new Size(currentWidth, currentHeight);
+            Size current = primarySlot.Session.Resolution.Width > 0
+                ? new Size(primarySlot.Session.Resolution.Width, primarySlot.Session.Resolution.Height)
+                : currentResolution;
+            int currentWidth = current.Width;
+            int currentHeight = current.Height;
             
             foreach (var res in supportedResolutions)
             {
@@ -1267,12 +986,12 @@ namespace WebcamWindows
                 if (isCurrent)
                 {
                     resItem.Text = "✓ " + resText;
-                    resItem.Font = boldFont;
+                    resItem.Font = menuBoldFont;
                 }
                 else
                 {
                     resItem.Text = "    " + resText;
-                    resItem.Font = baseFont;
+                    resItem.Font = menuBaseFont;
                 }
                 
                 resItem.Tag = res;
@@ -1282,7 +1001,7 @@ namespace WebcamWindows
             
             parentMenu.DropDownItems.Add(new ToolStripSeparator());
             ToolStripMenuItem refreshResItem = new ToolStripMenuItem("Refresh Resolutions");
-            refreshResItem.Font = baseFont;
+            refreshResItem.Font = menuBaseFont;
             refreshResItem.Click += RefreshResolutions_Click;
             parentMenu.DropDownItems.Add(refreshResItem);
         }
@@ -1292,7 +1011,7 @@ namespace WebcamWindows
         {
             if (isDisposing) return;
             
-            if (deviceIndex == currentDeviceIndex && videoCapture != null && isWebcamEnabled)
+            if (deviceIndex == currentDeviceIndex && primarySlot.Session != null && isWebcamEnabled)
             {
                 return;
             }
@@ -1356,6 +1075,7 @@ namespace WebcamWindows
                 string previousId = GetPrimaryDeviceId();
                 string previousName = currentWebcamName;
                 savedPrimaryDeviceId = previousId;
+                InvalidateVideoFormatCache();
                 
                 bool wasEnabled = isWebcamEnabled;
                 if (isWebcamEnabled)
@@ -1406,31 +1126,29 @@ namespace WebcamWindows
             }
         }
 
-        private void ResolutionMenuItem_Click(object sender, EventArgs e)
+        private async void ResolutionMenuItem_Click(object sender, EventArgs e)
         {
             if (isDisposing || !(sender is ToolStripMenuItem menuItem)) return;
             
             if (menuItem.Tag is Size selectedRes)
             {
-                SetWebcamResolution(selectedRes.Width, selectedRes.Height);
+                await SetWebcamResolutionAsync(selectedRes.Width, selectedRes.Height);
             }
         }
 
-        private void RefreshResolutions_Click(object sender, EventArgs e)
+        private async void RefreshResolutions_Click(object sender, EventArgs e)
         {
-            if (isDisposing || videoCapture == null || !isWebcamEnabled) return;
+            if (isDisposing || primarySlot.Session == null || !isWebcamEnabled) return;
             
             try
             {
                 this.Cursor = Cursors.WaitCursor;
                 ShowSwitchingScreen("REFRESHING RESOLUTIONS...");
-                
-                supportedResolutions.Clear();
-                supportedResolutions = GetSupportedResolutions(videoCapture);
-                
+                InvalidateVideoFormatCache(GetPrimaryDeviceId());
+                await RestartSlotAsync(primarySlot);
                 UpdateTrayMenu();
                 
-                MessageBox.Show($"Found {supportedResolutions.Count} supported resolution(s)", 
+                MessageBox.Show("Resolution modes were refreshed.",
                                "Resolution Refresh", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             catch (Exception ex)
@@ -1445,88 +1163,64 @@ namespace WebcamWindows
             }
         }
 
-        private void SetWebcamResolution(int width, int height)
+        private async Task SetWebcamResolutionAsync(int width, int height)
         {
-            if (isDisposing || videoCapture == null || !isWebcamEnabled) return;
+            if (isDisposing || primarySlot.Session == null || !isWebcamEnabled) return;
 
-            var currentWidth = (int)videoCapture.Get(VideoCaptureProperties.FrameWidth);
-            var currentHeight = (int)videoCapture.Get(VideoCaptureProperties.FrameHeight);
+            Size currentResolution = primarySlot.Session.Resolution.Width > 0
+                ? new Size(primarySlot.Session.Resolution.Width, primarySlot.Session.Resolution.Height)
+                : new Size(this.currentResolution.Width, this.currentResolution.Height);
             
-            if (Math.Abs(currentWidth - width) <= 5 && Math.Abs(currentHeight - height) <= 5)
+            if (Math.Abs(currentResolution.Width - width) <= 5 && Math.Abs(currentResolution.Height - height) <= 5)
             {
                 System.Diagnostics.Debug.WriteLine($"Resolution {width}x{height} is already active");
                 return;
             }
 
-            string cameraName = currentWebcamName;
-            int deviceIndex = currentDeviceIndex;
-            this.Cursor = Cursors.WaitCursor;
-            frameTimer.Stop();
+            Size previousPreferred = primarySlot.PreferredResolution.Width > 0
+                ? new Size(primarySlot.PreferredResolution.Width, primarySlot.PreferredResolution.Height)
+                : currentResolution;
+            primarySlot.PreferredResolution = new System.Drawing.Size(width, height);
+            savedWidth = width;
+            savedHeight = height;
             ShowSwitchingScreen($"CHANGING TO {width}x{height}...");
-            try
+            await RestartSlotAsync(primarySlot);
+            CameraSession updatedSession = primarySlot.Session;
+            if (updatedSession != null &&
+                await WaitForSessionStartAsync(updatedSession, TimeSpan.FromSeconds(10)))
             {
-                var result = TryResolutionChange(() =>
+                if (updatedSession.State == CameraSessionState.Running)
                 {
-                    lock (lockObject)
-                    {
-                        if (videoCapture == null || !videoCapture.IsOpened())
-                            throw new InvalidOperationException("Webcam not available for resolution change.");
-
-                        videoCapture.Set(VideoCaptureProperties.FrameWidth, width);
-                        videoCapture.Set(VideoCaptureProperties.FrameHeight, height);
-                        System.Threading.Thread.Sleep(200);
-
-                        var actualWidth = (int)videoCapture.Get(VideoCaptureProperties.FrameWidth);
-                        var actualHeight = (int)videoCapture.Get(VideoCaptureProperties.FrameHeight);
-                        if (actualWidth != width || actualHeight != height)
-                            throw new InvalidOperationException($"Camera selected {actualWidth}x{actualHeight} instead.");
-
-                        VerifyCaptureFrames(videoCapture);
-                        currentResolution = new Size(actualWidth, actualHeight);
-                        savedWidth = actualWidth;
-                        savedHeight = actualHeight;
-                    }
-                }, () =>
-                {
-                    savedWidth = currentWidth;
-                    savedHeight = currentHeight;
-                    currentResolution = new Size(currentWidth, currentHeight);
-                    if (!StartWebcam(deviceIndex))
-                        throw new InvalidOperationException("The previous camera could not be restarted.");
-                });
-
-                if (result.ChangeError == null)
-                {
-                    consecutiveReadFailures = 0;
-                    frameTimer.Start();
                     UpdateTrayMenu();
-                    ClearDisabledScreen();
                     SaveSettings();
-                }
-                else
-                {
-                    System.Diagnostics.Debug.WriteLine($"Resolution change failed: {result.ChangeError}");
-                    if (result.RecoveryError == null)
-                    {
-                        MessageBox.Show($"Failed to change resolution to {width}x{height}:\n{result.ChangeError.Message}\n\nCamera resumed at {currentResolution.Width}x{currentResolution.Height}.",
-                            "Resolution Change Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    }
-                    else
-                    {
-                        System.Diagnostics.Debug.WriteLine($"Camera recovery failed: {result.RecoveryError}");
-                        currentWebcamName = cameraName;
-                        UpdateWindowTitle(cameraName);
-                        UpdateTrayMenu();
-                        ShowStatusScreen("CAMERA RECOVERY FAILED\nSelect the camera or use Refresh Webcams to retry.", Color.DarkRed);
-                        MessageBox.Show($"Failed to change resolution to {width}x{height}:\n{result.ChangeError.Message}\n\nCould not restore {currentWidth}x{currentHeight}:\n{result.RecoveryError.Message}\n\n{OpenCvCameraCapture.CameraHelp}",
-                            "Camera Recovery Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    }
+                    return;
                 }
             }
-            finally
+
+            if (updatedSession == null || updatedSession.State == CameraSessionState.Failed)
             {
-                this.Cursor = Cursors.Default;
+                primarySlot.PreferredResolution = new System.Drawing.Size(previousPreferred.Width, previousPreferred.Height);
+                savedWidth = previousPreferred.Width;
+                savedHeight = previousPreferred.Height;
+                await RestartSlotAsync(primarySlot);
+                MessageBox.Show("The requested resolution could not be started. The previous resolution will be restored if the camera remains available.",
+                    "Resolution Change Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
+            else
+            {
+                ShowStatusScreen("CAMERA START IS TAKING TOO LONG\nThe camera remains owned by its capture worker.", Color.DarkRed);
+                MessageBox.Show("The camera has not confirmed the requested resolution. Its capture worker remains in control and the device will not be reopened until it releases the camera.",
+                    "Camera Still Starting", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        private static async Task<bool> WaitForSessionStartAsync(CameraSession session, TimeSpan timeout)
+        {
+            long deadline = Stopwatch.GetTimestamp() + (long)(timeout.TotalSeconds * Stopwatch.Frequency);
+            while (session.State == CameraSessionState.Starting &&
+                Stopwatch.GetTimestamp() < deadline)
+                await Task.Delay(50);
+            return session.State != CameraSessionState.Starting;
         }
 
         internal static (Exception ChangeError, Exception RecoveryError) TryResolutionChange(Action change, Action recover)
@@ -1548,20 +1242,6 @@ namespace WebcamWindows
                     return (changeError, recoveryError);
                 }
             }
-        }
-
-        private static void VerifyCaptureFrames(VideoCapture capture)
-        {
-            for (int attempts = 0; attempts < 3; attempts++)
-            {
-                using (var testFrame = new Mat())
-                {
-                    if (capture.Read(testFrame) && !testFrame.Empty())
-                        return;
-                }
-                System.Threading.Thread.Sleep(100);
-            }
-            throw new InvalidOperationException("The camera did not deliver frames at the selected resolution.");
         }
 
         private void EnableDisableMenuItem_Click(object sender, EventArgs e)
@@ -1636,34 +1316,28 @@ namespace WebcamWindows
                 diagnostics += $"Current resolution: {currentResolution.Width}x{currentResolution.Height}\r\n";
                 diagnostics += $"Supported resolutions: {supportedResolutions.Count}\r\n";
                 
-                lock (lockObject)
+                CameraSession session = primarySlot.Session;
+                if (session != null)
                 {
-                    if (videoCapture != null)
-                    {
-                        diagnostics += $"VideoCapture opened: {videoCapture.IsOpened()}\r\n";
-                        
-                        if (videoCapture.IsOpened())
-                        {
-                            try
-                            {
-                                double width = videoCapture.Get(VideoCaptureProperties.FrameWidth);
-                                double height = videoCapture.Get(VideoCaptureProperties.FrameHeight);
-                                double fps = videoCapture.Get(VideoCaptureProperties.Fps);
-                                
-                                diagnostics += $"Actual resolution: {width}x{height}\r\n";
-                                diagnostics += $"Actual FPS: {fps}\r\n";
-                            }
-                            catch (Exception ex)
-                            {
-                                diagnostics += $"Error getting webcam properties: {ex.Message}\r\n";
-                            }
-                        }
-                    }
-                    else
-                    {
-                        diagnostics += "VideoCapture: null\r\n";
-                    }
+                    System.Drawing.Size actual = session.Resolution;
+                    diagnostics += $"Capture state: {session.State}\r\n";
+                    diagnostics += $"Actual resolution: {actual.Width}x{actual.Height}\r\n";
+                    diagnostics += $"Requested backend: {session.BackendName}\r\n";
+                    diagnostics += $"Requested FPS: {captureFrameRate:F0}\r\n";
+                    diagnostics += $"Driver accepted FPS request: {session.FrameRateRequestAccepted}\r\n";
+                    diagnostics += $"Reported FPS: {session.FramesPerSecond:F1}\r\n";
+                    diagnostics += $"Measured captured FPS: {session.MeasuredFramesPerSecond:F1}\r\n";
+                    diagnostics += $"Frames captured/taken/presented/replaced: {session.FramesCaptured}/" +
+                        $"{session.FramesTaken}/{session.FramesPresented}/{session.FramesReplaced}\r\n";
+                    diagnostics += $"Last capture+conversion: {session.LastReadMilliseconds:F1} ms\r\n";
+                    diagnostics += $"Last frame age: {session.TimeSinceLastFrame.TotalMilliseconds:F0} ms\r\n";
+                    if (!string.IsNullOrEmpty(session.Error))
+                        diagnostics += $"Capture error: {session.Error}\r\n";
                 }
+                else
+                    diagnostics += $"Capture state: stopped; last known FPS target {captureFrameRate:F0}\r\n";
+
+                diagnostics += $"\r\nRecent local camera operations:\r\n{GetCameraOperationLog()}\r\n";
                 
                 diagnostics += $"\r\nFrame timer running: {frameTimer?.Enabled ?? false}\r\n";
                 diagnostics += $"Frame timer interval: {frameTimer?.Interval ?? 0}ms\r\n";
@@ -1688,7 +1362,7 @@ namespace WebcamWindows
                                            "Detailed Formats", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
                 if (result == DialogResult.Yes && currentDeviceIndex >= 0)
                 {
-                    ShowDetailedVideoFormats(cameraDevices[currentDeviceIndex].CaptureIndex);
+                    ShowDetailedVideoFormats(cameraDevices[currentDeviceIndex]);
                 }
             }
             catch (Exception ex)
@@ -1697,18 +1371,19 @@ namespace WebcamWindows
             }
         }
 
-        private void ShowDetailedVideoFormats(int deviceIndex)
+        private void ShowDetailedVideoFormats(CameraDevice device)
         {
             try
             {
-                var formats = GetSupportedVideoFormats(deviceIndex);
-                
-                string info = $"=== DETAILED VIDEO FORMATS FOR WEBCAM {deviceIndex} ===\r\n";
-                CameraDevice device = cameraDevices.FirstOrDefault(d => d.CaptureIndex == deviceIndex);
-                if (device != null)
+                List<VideoFormat> formats = GetCachedVideoFormats(device.Id);
+                if (formats == null)
                 {
-                    info += $"Device: {device.Name}\r\n\r\n";
+                    ShowDiagnosticsDialog("No cached video formats are available for this camera. " +
+                        "Formats are queried during a coordinated camera start; select and start the camera first.");
+                    return;
                 }
+                string info = $"=== DETAILED VIDEO FORMATS FOR WEBCAM {device.CaptureIndex} ===\r\n";
+                info += $"Device: {device.Name}\r\n\r\n";
                 
                 if (formats.Count > 0)
                 {
@@ -1746,7 +1421,7 @@ namespace WebcamWindows
         {
             try
             {
-                Form diagForm = new Form()
+                using Form diagForm = new Form()
                 {
                     Text = "Webcam Diagnostics",
                     Size = new System.Drawing.Size(600, 700),
@@ -1756,12 +1431,13 @@ namespace WebcamWindows
                     MaximizeBox = false
                 };
                 
+                using Font diagnosticFont = new Font("Consolas", 9);
                 TextBox textBox = new TextBox()
                 {
                     Multiline = true,
                     ScrollBars = ScrollBars.Vertical,
                     ReadOnly = true,
-                    Font = new Font("Consolas", 9),
+                    Font = diagnosticFont,
                     Dock = DockStyle.Fill,
                     Text = diagnostics
                 };
@@ -1954,6 +1630,8 @@ namespace WebcamWindows
                 {
                     System.Diagnostics.Debug.WriteLine($"Error during dispose: {ex.Message}");
                 }
+                menuBaseFont.Dispose();
+                menuBoldFont.Dispose();
             }
             
             base.Dispose(disposing);
@@ -1984,17 +1662,31 @@ namespace WebcamWindows
                     LastDualLayout = lastDualLayout.ToString(),
                     InsetX = insetX,
                     InsetY = insetY,
-                    InsetWidth = insetWidth
+                    InsetWidth = insetWidth,
+                    CaptureFrameRate = captureFrameRate
                 };
                 string configPath = settingsFilePath ?? (string.IsNullOrEmpty(Environment.ProcessPath)
                     ? System.IO.Path.Combine(AppContext.BaseDirectory, "WebcamWindows.json") 
                     : System.IO.Path.ChangeExtension(Environment.ProcessPath, ".json"));
-                string json = JsonSerializer.Serialize(settings, new JsonSerializerOptions { WriteIndented = true });
-                System.IO.File.WriteAllText(configPath, json, System.Text.Encoding.UTF8);
+                string json = JsonSerializer.Serialize(settings, SettingsJsonOptions);
+                string temporaryPath = configPath + $".{Guid.NewGuid():N}.tmp";
+                try
+                {
+                    System.IO.File.WriteAllText(temporaryPath, json, System.Text.Encoding.UTF8);
+                    System.IO.File.Move(temporaryPath, configPath, true);
+                }
+                finally
+                {
+                    if (System.IO.File.Exists(temporaryPath))
+                        System.IO.File.Delete(temporaryPath);
+                }
             }
             catch (Exception ex)
             {
                 System.Diagnostics.Debug.WriteLine($"Failed to save settings: {ex.Message}");
+                if (!isDisposing && trayIcon != null && trayIcon.Visible)
+                    trayIcon.ShowBalloonTip(4000, "Webcam Viewer settings",
+                        $"Settings could not be saved: {ex.Message}", ToolTipIcon.Error);
             }
         }
 
@@ -2009,79 +1701,109 @@ namespace WebcamWindows
                 
                 if (System.IO.File.Exists(configPath))
                 {
+                    if (new System.IO.FileInfo(configPath).Length > 64 * 1024)
+                        throw new InvalidDataException("The settings file exceeds the 64 KB safety limit.");
+
                     string json = System.IO.File.ReadAllText(configPath, System.Text.Encoding.UTF8);
                     using (var doc = JsonDocument.Parse(json))
                     {
                         var root = doc.RootElement;
-                        LoadDualSettings(root);
+                        if (root.ValueKind != JsonValueKind.Object)
+                            throw new InvalidDataException("The settings document must contain a JSON object.");
 
-                        if (root.TryGetProperty("BackgroundColorArgb", out var backgroundProp))
-                        {
-                            videoPanel.BackColor = Color.FromArgb(backgroundProp.GetInt32());
-                        }
-                        
-                        if (root.TryGetProperty("LastWebcamName", out var nameProp))
-                        {
-                            savedWebcamName = nameProp.GetString();
-                        }
-                        
-                        if (root.TryGetProperty("ResolutionWidth", out var wProp))
-                        {
-                            savedWidth = wProp.GetInt32();
-                        }
-                        
-                        if (root.TryGetProperty("ResolutionHeight", out var hProp))
-                        {
-                            savedHeight = hProp.GetInt32();
-                        }
+                        string loadedName = GetStringSetting(root, "LastWebcamName");
+                        int loadedWidth = GetIntSetting(root, "ResolutionWidth");
+                        int loadedHeight = GetIntSetting(root, "ResolutionHeight");
+                        ValidateResolution(loadedWidth, loadedHeight, "primary");
+                        bool loadedEnabled = GetBoolSetting(root, "IsWebcamEnabled", true);
+                        bool loadedFullScreen = GetBoolSetting(root, "IsFullScreen", false);
+                        bool loadedTopMost = GetBoolSetting(root, "TopMost", false);
+                        bool loadedMinimizeToTray = GetBoolSetting(root, "MinimizeToTrayEnabled", false);
+                        bool loadedBorderless = GetBoolSetting(root, "IsBorderless", false);
+                        double loadedFrameRate = GetDoubleSetting(root, "CaptureFrameRate", 30);
+                        if (!double.IsFinite(loadedFrameRate) || loadedFrameRate < 1 || loadedFrameRate > 120)
+                            throw new InvalidDataException("The saved frame rate must be between 1 and 120 FPS.");
+                        DualViewerSettings dualSettings = DualViewerSettings.Read(root);
+
+                        if (root.TryGetProperty("BackgroundColorArgb", out JsonElement backgroundProp) &&
+                            backgroundProp.ValueKind == JsonValueKind.Number &&
+                            backgroundProp.TryGetInt32(out int backgroundArgb))
+                            videoPanel.BackColor = Color.FromArgb(backgroundArgb);
+
+                        ApplyDualSettings(dualSettings);
+                        savedWebcamName = loadedName;
+                        savedWidth = loadedWidth;
+                        savedHeight = loadedHeight;
                         if (savedWidth > 0 && savedHeight > 0)
-                        {
                             currentResolution = new Size(savedWidth, savedHeight);
-                        }
-                        
-                        if (root.TryGetProperty("IsWebcamEnabled", out var enabledProp))
-                        {
-                            isWebcamEnabled = enabledProp.GetBoolean();
-                        }
-                        
-                        if (root.TryGetProperty("IsFullScreen", out var fsProp))
-                        {
-                            bool shouldFullScreen = fsProp.GetBoolean();
-                            if (shouldFullScreen != isFullScreen)
-                            {
-                                ToggleFullScreen();
-                            }
-                        }
-                        
-                        if (root.TryGetProperty("TopMost", out var tmProp))
-                        {
-                            this.TopMost = tmProp.GetBoolean();
-                        }
-                        
-                        if (root.TryGetProperty("MinimizeToTrayEnabled", out var mttProp))
-                        {
-                            minimizeToTrayEnabled = mttProp.GetBoolean();
-                        }
-                        
-                        if (root.TryGetProperty("IsBorderless", out var borderlessProp))
-                        {
-                            bool shouldBorderless = borderlessProp.GetBoolean();
-                            if (shouldBorderless != isBorderless)
-                            {
-                                ToggleWindowMode();
-                            }
-                        }
+                        isWebcamEnabled = loadedEnabled;
+                        captureFrameRate = loadedFrameRate;
+                        frameTimer.Interval = Math.Max(1, (int)Math.Round(1000d / captureFrameRate));
+                        if (loadedFullScreen != isFullScreen)
+                            ToggleFullScreen();
+                        TopMost = loadedTopMost;
+                        minimizeToTrayEnabled = loadedMinimizeToTray;
+                        if (loadedBorderless != isBorderless)
+                            ToggleWindowMode();
                     }
                 }
             }
             catch (Exception ex)
             {
                 System.Diagnostics.Debug.WriteLine($"Failed to load settings: {ex.Message}");
+                if (!isDisposing)
+                    MessageBox.Show($"Settings could not be loaded. Safe defaults will be used.\n\n{ex.Message}",
+                        "Webcam Viewer Settings", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
             finally
             {
                 isLoadingSettings = false;
             }
+        }
+
+        internal static string GetStringSetting(JsonElement root, string name, string defaultValue = null)
+        {
+            if (!root.TryGetProperty(name, out JsonElement value) || value.ValueKind == JsonValueKind.Null)
+                return defaultValue;
+            if (value.ValueKind != JsonValueKind.String)
+                throw new InvalidDataException($"The '{name}' setting must be a string.");
+            return value.GetString();
+        }
+
+        private static int GetIntSetting(JsonElement root, string name, int defaultValue = 0)
+        {
+            if (!root.TryGetProperty(name, out JsonElement value))
+                return defaultValue;
+            if (value.ValueKind != JsonValueKind.Number || !value.TryGetInt32(out int result))
+                throw new InvalidDataException($"The '{name}' setting must be an integer.");
+            return result;
+        }
+
+        private static bool GetBoolSetting(JsonElement root, string name, bool defaultValue)
+        {
+            if (!root.TryGetProperty(name, out JsonElement value))
+                return defaultValue;
+            if (value.ValueKind != JsonValueKind.True && value.ValueKind != JsonValueKind.False)
+                throw new InvalidDataException($"The '{name}' setting must be a boolean.");
+            return value.GetBoolean();
+        }
+
+        private static double GetDoubleSetting(JsonElement root, string name, double defaultValue)
+        {
+            if (!root.TryGetProperty(name, out JsonElement value))
+                return defaultValue;
+            if (value.ValueKind != JsonValueKind.Number || !value.TryGetDouble(out double result))
+                throw new InvalidDataException($"The '{name}' setting must be a number.");
+            return result;
+        }
+
+        private static void ValidateResolution(int width, int height, string setting)
+        {
+            if (width == 0 && height == 0)
+                return;
+            if (width <= 0 || height <= 0 || width > 16384 || height > 16384 ||
+                (long)width * height > 100_000_000)
+                throw new InvalidDataException($"The saved {setting} camera resolution is outside the supported safety limits.");
         }
     }
 }

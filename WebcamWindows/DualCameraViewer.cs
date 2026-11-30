@@ -1,8 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
+using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
@@ -98,7 +101,10 @@ namespace WebcamWindows
             int height = root.TryGetProperty("SecondaryResolutionHeight", out var h) &&
                 h.ValueKind == JsonValueKind.Number && h.TryGetInt32(out int sh) ? sh : 0;
             if (width > 0 && height > 0)
-                settings.SecondaryResolution = new Size(width, height);
+            {
+                if (width <= 16384 && height <= 16384 && (long)width * height <= 100_000_000)
+                    settings.SecondaryResolution = new Size(width, height);
+            }
             if (root.TryGetProperty("CameraLayout", out var layout) && layout.ValueKind == JsonValueKind.String &&
                 Enum.TryParse(layout.GetString(), out CameraLayoutMode parsed) && Enum.IsDefined(parsed))
                 settings.Layout = parsed;
@@ -138,17 +144,27 @@ namespace WebcamWindows
             public string DeviceName;
             public Size PreferredResolution;
             public List<Size> Resolutions = new List<Size>();
+            public List<VideoFormat> Formats = new List<VideoFormat>();
             public CameraSession Session;
             public Task Stopping = Task.CompletedTask;
+            public CancellationTokenSource StartCancellation = new CancellationTokenSource();
             public int Generation;
             public CameraSessionState? LastState;
             public bool IsStalled;
+            public bool FrameRateWarningReported;
+            public long StopWaitStarted;
+            public bool StopWaitWarningReported;
             public Panel View;
             public Label Status;
         }
 
         private List<CameraDevice> cameraDevices = new List<CameraDevice>();
+        private readonly Dictionary<string, List<VideoFormat>> videoFormatCache =
+            new Dictionary<string, List<VideoFormat>>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, List<Size>> resolutionCache =
+            new Dictionary<string, List<Size>>(StringComparer.OrdinalIgnoreCase);
         private Func<CameraDevice, Size?, bool, CameraSession> cameraSessionFactory;
+        private readonly CameraDeviceLeaseManager cameraDeviceLeases = new CameraDeviceLeaseManager();
         private readonly CameraSlot primarySlot = new CameraSlot();
         private readonly CameraSlot secondarySlot = new CameraSlot();
         private CameraLayoutMode layoutMode = CameraLayoutMode.Single;
@@ -157,6 +173,9 @@ namespace WebcamWindows
         private double insetX = 0.68;
         private double insetY = 0.65;
         private double insetWidth = 0.28;
+        private double captureFrameRate = 30;
+        private readonly Queue<string> cameraOperationLog = new Queue<string>();
+        private readonly object cameraOperationLogLock = new object();
         private bool movingInset;
         private bool resizingInset;
         private int layoutGeneration;
@@ -166,6 +185,26 @@ namespace WebcamWindows
         private int FindDeviceIndex(string id, string name)
         {
             return CameraDevice.FindIndex(cameraDevices, id, name);
+        }
+
+        private List<VideoFormat> GetCachedVideoFormats(string deviceId)
+        {
+            return deviceId != null && videoFormatCache.TryGetValue(deviceId, out List<VideoFormat> formats)
+                ? formats.ToList() : null;
+        }
+
+        private void InvalidateVideoFormatCache(string deviceId = null)
+        {
+            if (string.IsNullOrEmpty(deviceId))
+            {
+                videoFormatCache.Clear();
+                resolutionCache.Clear();
+            }
+            else
+            {
+                videoFormatCache.Remove(deviceId);
+                resolutionCache.Remove(deviceId);
+            }
         }
 
         private string GetPrimaryDeviceId()
@@ -364,6 +403,7 @@ namespace WebcamWindows
             dual.Click += async (s, e) => await SetLayoutAsync(lastDualLayout);
             mode.DropDownItems.Add(dual);
             trayContextMenu.Items.Add(mode);
+            AddFrameRateMenu();
 
             if (layoutMode != CameraLayoutMode.Single)
             {
@@ -377,6 +417,54 @@ namespace WebcamWindows
                 trayContextMenu.Items.Add(CreateResolutionMenu("Primary Resolution", primarySlot));
                 trayContextMenu.Items.Add(CreateResolutionMenu("Secondary Resolution", secondarySlot));
             }
+        }
+
+        private void AddFrameRateMenu()
+            {
+                var menu = new ToolStripMenuItem("Camera Frame Rate");
+                foreach (double frameRate in new[] { 15d, 30d, 60d })
+                {
+                    var item = new ToolStripMenuItem($"{frameRate:0} FPS")
+                    {
+                        Checked = captureFrameRate == frameRate,
+                        Enabled = IsFrameRateSupported(primarySlot, frameRate) &&
+                            (layoutMode == CameraLayoutMode.Single || IsFrameRateSupported(secondarySlot, frameRate))
+                    };
+                    item.Click += async (s, e) => await SetFrameRateAsync(frameRate);
+                    menu.DropDownItems.Add(item);
+                }
+                trayContextMenu.Items.Add(menu);
+            }
+
+        private static bool IsFrameRateSupported(CameraSlot slot, double frameRate)
+        {
+            if (slot.Formats.Count == 0 || slot.PreferredResolution.Width <= 0 ||
+                slot.PreferredResolution.Height <= 0)
+                return true;
+
+            return slot.Formats.Any(format =>
+                format.Width == slot.PreferredResolution.Width &&
+                format.Height == slot.PreferredResolution.Height &&
+                format.FrameRate > 0 && Math.Abs(format.FrameRate - frameRate) < 1);
+        }
+
+        private async Task SetFrameRateAsync(double frameRate)
+        {
+            if (isDisposing || captureFrameRate == frameRate)
+                return;
+
+            CameraSession.NormalizeFrameRate(frameRate);
+            captureFrameRate = frameRate;
+            frameTimer.Interval = Math.Max(1, (int)Math.Round(1000d / captureFrameRate));
+            SaveSettings();
+            UpdateTrayMenu();
+
+            if (!isWebcamEnabled)
+                return;
+            if (layoutMode == CameraLayoutMode.Single)
+                await RestartSlotAsync(primarySlot);
+            else
+                await Task.WhenAll(RestartSlotAsync(primarySlot), RestartSlotAsync(secondarySlot));
         }
 
         private void AddLayoutItem(ToolStripMenuItem menu, string text, CameraLayoutMode value)
@@ -494,7 +582,16 @@ namespace WebcamWindows
                 StopSlot(secondarySlot);
                 frameTimer.Stop();
                 if (isWebcamEnabled && !primarySlot.Stopping.IsCompleted)
+                {
                     ShowStatusScreen("WAITING FOR CAMERA TO RELEASE...", Color.Navy);
+                    if (await Task.WhenAny(primarySlot.Stopping, Task.Delay(TimeSpan.FromSeconds(5))) !=
+                        primarySlot.Stopping && generation == layoutGeneration)
+                    {
+                        ShowStatusScreen("THE CAMERA DRIVER IS STILL BLOCKED.\n" +
+                            "Its device remains reserved. The viewer will not open it concurrently.", Color.DarkOrange);
+                        RecordCameraOperation($"{primarySlot.DeviceName ?? "Camera"}: mode transition waiting over 5 seconds for stop");
+                    }
+                }
                 await primarySlot.Stopping;
                 if (isDisposing || layoutMode != CameraLayoutMode.Single || generation != layoutGeneration)
                     return;
@@ -546,15 +643,17 @@ namespace WebcamWindows
         {
             StopSlot(slot);
             int generation = slot.Generation;
+            CancellationTokenSource startCancellation = slot.StartCancellation;
+            CancellationToken cancellationToken = startCancellation.Token;
             slot.Resolutions.Clear();
             ShowSlotStatus(slot, !isWebcamEnabled ? "Camera disabled" :
                 slot.Stopping.IsCompleted ? "Starting camera..." : "Waiting for the previous camera to release...");
-            if (!isWebcamEnabled || layoutMode == CameraLayoutMode.Single || isDisposing)
+            if (!isWebcamEnabled || (layoutMode == CameraLayoutMode.Single && slot != primarySlot) || isDisposing)
                 return;
             try
             {
                 await slot.Stopping;
-                if (isDisposing || layoutMode == CameraLayoutMode.Single || !isWebcamEnabled ||
+                if (isDisposing || (layoutMode == CameraLayoutMode.Single && slot != primarySlot) || !isWebcamEnabled ||
                     generation != slot.Generation)
                     return;
                 ShowSlotStatus(slot, "Starting camera...");
@@ -568,23 +667,52 @@ namespace WebcamWindows
                 CameraDevice device = cameraDevices[index];
                 CameraSlot other = slot == primarySlot ? secondarySlot : primarySlot;
                 int otherIndex = FindDeviceIndex(other.DeviceId, other.DeviceName);
-                if (otherIndex >= 0 && string.Equals(device.Id, cameraDevices[otherIndex].Id, StringComparison.OrdinalIgnoreCase))
+                if (layoutMode != CameraLayoutMode.Single && otherIndex >= 0 &&
+                    string.Equals(device.Id, cameraDevices[otherIndex].Id, StringComparison.OrdinalIgnoreCase))
                 {
                     ShowSlotStatus(slot, "Select a different camera.");
                     return;
                 }
 
-                var formats = await Task.Run(() =>
+                Task<IDisposable> leaseWait = cameraDeviceLeases.AcquireAsync(device.Id, cancellationToken).AsTask();
+                Task leaseWarning = Task.Delay(TimeSpan.FromSeconds(5));
+                if (await Task.WhenAny(leaseWait, leaseWarning) != leaseWait)
                 {
-                    if (!IsDeviceIndexCurrent(device))
-                        throw new InvalidOperationException("The camera list changed. Refresh cameras to retry.");
-                    var detected = device.UsesDirectShow
-                        ? GetSupportedVideoFormats(device.CaptureIndex) : new List<VideoFormat>();
-                    if (!IsDeviceIndexCurrent(device))
-                        throw new InvalidOperationException("The camera list changed. Refresh cameras to retry.");
-                    return detected;
-                });
-                if (isDisposing || layoutMode == CameraLayoutMode.Single || !isWebcamEnabled ||
+                    ShowSlotStatus(slot, "Waiting for the previous capture to release this camera. " +
+                        "The device remains reserved until its owner exits the native operation.");
+                    RecordCameraOperation($"{device.Name}: waiting over 5 seconds for the current device owner");
+                }
+                IDisposable deviceLease = await leaseWait;
+                bool leaseTransferred = false;
+                try
+                {
+                    if (isDisposing || (layoutMode == CameraLayoutMode.Single && slot != primarySlot) ||
+                        !isWebcamEnabled || generation != slot.Generation)
+                        return;
+
+                List<VideoFormat> formats = null;
+                bool cacheMiss = device.UsesDirectShow &&
+                    !videoFormatCache.TryGetValue(device.Id, out formats);
+                if (!device.UsesDirectShow)
+                    formats = new List<VideoFormat>();
+                else if (cacheMiss)
+                {
+                    formats = await Task.Run(() =>
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (!IsDeviceIndexCurrent(device))
+                            throw new InvalidOperationException("The camera list changed. Refresh cameras to retry.");
+                        var detected = GetSupportedVideoFormats(device.CaptureIndex);
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (!IsDeviceIndexCurrent(device))
+                            throw new InvalidOperationException("The camera list changed. Refresh cameras to retry.");
+                        return detected;
+                    });
+                    videoFormatCache[device.Id] = formats.ToList();
+                }
+                else
+                    formats = formats.ToList();
+                if (isDisposing || (layoutMode == CameraLayoutMode.Single && slot != primarySlot) || !isWebcamEnabled ||
                     generation != slot.Generation)
                     return;
                 int currentIndex = FindDeviceIndex(device.Id, null);
@@ -595,6 +723,7 @@ namespace WebcamWindows
                 }
                 slot.DeviceId = device.Id;
                 slot.DeviceName = device.Name;
+                slot.Formats = formats;
                 if (slot == primarySlot)
                 {
                     currentDeviceIndex = currentIndex;
@@ -605,6 +734,9 @@ namespace WebcamWindows
                 slot.Resolutions = formats.Select(f => new Size(f.Width, f.Height))
                     .Where(r => r.Width > 0 && r.Height > 0).Distinct()
                     .OrderBy(r => (long)r.Width * r.Height).ToList();
+                if (slot.Resolutions.Count == 0 &&
+                    resolutionCache.TryGetValue(device.Id, out List<Size> cachedResolutions))
+                    slot.Resolutions = cachedResolutions.ToList();
                 Size target = slot.PreferredResolution;
                 if (slot.Resolutions.Count > 0 && !slot.Resolutions.Contains(target))
                     target = slot.Resolutions[0];
@@ -613,11 +745,27 @@ namespace WebcamWindows
                     slot.PreferredResolution = requested.Value;
                 slot.Session = cameraSessionFactory(device, requested, slot.Resolutions.Count == 0);
                 slot.LastState = null;
+                slot.FrameRateWarningReported = false;
+                slot.StopWaitStarted = 0;
+                slot.StopWaitWarningReported = false;
+                RecordCameraOperation($"{device.Name}: capture session started");
+                leaseTransferred = true;
+                _ = ReleaseDeviceLeaseAfterSessionStopsAsync(slot.Session, deviceLease);
                 UpdateTrayMenu();
+                }
+                finally
+                {
+                    if (!leaseTransferred)
+                        deviceLease.Dispose();
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
             }
             catch (Exception ex)
             {
                 System.Diagnostics.Debug.WriteLine($"Error starting camera: {ex}");
+                RecordCameraOperation($"{slot.DeviceName ?? "Camera"}: start failed: {ex.Message}");
                 if (!isDisposing && generation == slot.Generation)
                     ShowSlotStatus(slot, $"Camera error: {ex.Message}");
             }
@@ -647,14 +795,33 @@ namespace WebcamWindows
         private void StopSlot(CameraSlot slot)
         {
             slot.Generation++;
+            slot.StartCancellation.Cancel();
+            slot.StartCancellation.Dispose();
+            slot.StartCancellation = new CancellationTokenSource();
             if (slot.Session != null)
             {
                 slot.Stopping = slot.Session.DisposeAsync().AsTask();
+                slot.StopWaitStarted = slot.Stopping.IsCompleted ? 0 : Stopwatch.GetTimestamp();
+                slot.StopWaitWarningReported = false;
+                RecordCameraOperation($"{slot.DeviceName ?? "Camera"}: stop requested");
                 slot.Session = null;
             }
             slot.LastState = null;
             slot.IsStalled = false;
+            slot.FrameRateWarningReported = false;
             ClearSlotImage(slot);
+        }
+
+        private static async Task ReleaseDeviceLeaseAfterSessionStopsAsync(CameraSession session, IDisposable deviceLease)
+        {
+            try
+            {
+                await session.Completion.ConfigureAwait(false);
+            }
+            finally
+            {
+                deviceLease.Dispose();
+            }
         }
 
         private void RenderDualViewer()
@@ -669,19 +836,53 @@ namespace WebcamWindows
         {
             CameraSession session = slot.Session;
             if (session == null)
+            {
+                if (!slot.Stopping.IsCompleted && slot.StopWaitStarted != 0 &&
+                    Stopwatch.GetElapsedTime(slot.StopWaitStarted) >= TimeSpan.FromSeconds(5) &&
+                    !slot.StopWaitWarningReported)
+                {
+                    slot.StopWaitWarningReported = true;
+                    string status = "The previous camera operation is still blocked. Its device remains reserved; " +
+                        "the viewer will not reopen it concurrently. Wait for the driver to return or restart the app.";
+                    ShowSlotStatus(slot, status);
+                    RecordCameraOperation($"{slot.DeviceName ?? "Camera"}: stop exceeded 5 seconds; device remains reserved");
+                }
                 return;
+            }
             CameraSessionState state = session.State;
             if (state != slot.LastState)
             {
                 slot.LastState = state;
                 if (state == CameraSessionState.Failed)
-                    ShowSlotStatus(slot, $"Camera error: {session.Error}\nRefresh or select a camera to retry.");
+                {
+                    RecordCameraOperation($"{slot.DeviceName ?? "Camera"}: capture failed: {session.Error}");
+                    if (layoutMode == CameraLayoutMode.Single && slot == primarySlot)
+                        ShowStatusScreen($"CAMERA ERROR\n{session.Error}\nRefresh or select a camera to retry.", Color.DarkRed);
+                    else
+                        ShowSlotStatus(slot, $"Camera error: {session.Error}\nRefresh or select a camera to retry.");
+                }
                 else if (state == CameraSessionState.Running)
                 {
                     slot.IsStalled = false;
                     if (slot.Resolutions.Count == 0 && session.SupportedResolutions.Count > 0)
                         slot.Resolutions = session.SupportedResolutions.ToList();
+                    if (session.SupportedResolutions.Count > 0)
+                        resolutionCache[slot.DeviceId] = session.SupportedResolutions.ToList();
                     Size actual = session.Resolution;
+                    double actualFrameRate = session.FramesPerSecond;
+                    bool frameRateMismatch = actualFrameRate > 0 &&
+                        Math.Abs(actualFrameRate - captureFrameRate) > Math.Max(1, captureFrameRate * 0.05);
+                    bool frameRateRequestRejected = session.BackendName != "unknown" &&
+                        !session.FrameRateRequestAccepted;
+                    if ((frameRateMismatch || frameRateRequestRejected) && !slot.FrameRateWarningReported)
+                    {
+                        slot.FrameRateWarningReported = true;
+                        trayIcon.ShowBalloonTip(4000, "Camera frame rate",
+                            frameRateMismatch
+                                ? $"{slot.DeviceName} is reporting {actualFrameRate:F1} FPS instead of {captureFrameRate:F0} FPS."
+                                : $"{slot.DeviceName} did not confirm the requested {captureFrameRate:F0} FPS setting.",
+                            ToolTipIcon.Warning);
+                    }
                     if (actual.Width > 0 && actual.Height > 0)
                     {
                         Size requested = slot.PreferredResolution;
@@ -697,6 +898,11 @@ namespace WebcamWindows
                             currentResolution = new OpenCvSharp.Size(actual.Width, actual.Height);
                         SaveSettings();
                         ArrangeDualViews();
+                        if (layoutMode == CameraLayoutMode.Single && slot == primarySlot)
+                        {
+                            supportedResolutions = slot.Resolutions
+                                .Select(r => new OpenCvSharp.Size(r.Width, r.Height)).ToList();
+                        }
                     }
                 }
                 UpdateTrayMenu();
@@ -706,6 +912,7 @@ namespace WebcamWindows
             {
                 slot.IsStalled = true;
                 ShowSlotStatus(slot, "Camera is taking too long to start.\nRefresh or select a camera to retry.");
+                RecordCameraOperation($"{slot.DeviceName ?? "Camera"}: startup exceeded 5 seconds");
             }
             if (state != CameraSessionState.Running)
                 return;
@@ -716,23 +923,59 @@ namespace WebcamWindows
                 {
                     slot.IsStalled = true;
                     ShowSlotStatus(slot, "Camera is not delivering frames.\nRefresh or select a camera to retry.");
+                    RecordCameraOperation($"{slot.DeviceName ?? "Camera"}: no frame delivered for over 5 seconds");
                 }
                 return;
             }
             slot.IsStalled = false;
+            if (layoutMode == CameraLayoutMode.Single && slot == primarySlot)
+            {
+                Image oldImage = videoPanel.BackgroundImage;
+                videoPanel.BackgroundImage = frame;
+                videoPanel.BackgroundImageLayout = ImageLayout.Zoom;
+                oldImage?.Dispose();
+                session.MarkFramePresented();
+                return;
+            }
             Image old = slot.View.BackgroundImage;
             slot.View.BackgroundImage = frame;
             old?.Dispose();
+            session.MarkFramePresented();
             slot.Status.Visible = false;
         }
 
         private void ShowSlotStatus(CameraSlot slot, string text)
         {
+            if (layoutMode == CameraLayoutMode.Single && slot == primarySlot)
+            {
+                if (!isWebcamEnabled)
+                    ShowDisabledScreen();
+                else
+                    ShowStatusScreen(text, Color.DarkGray);
+                return;
+            }
             if (slot.View == null || slot.View.IsDisposed)
                 return;
             ClearSlotImage(slot);
             slot.Status.Text = text;
             slot.Status.Visible = true;
+        }
+
+        private void RecordCameraOperation(string message)
+        {
+            string entry = $"{DateTimeOffset.Now:O} {message}";
+            lock (cameraOperationLogLock)
+            {
+                if (cameraOperationLog.Count == 64)
+                    cameraOperationLog.Dequeue();
+                cameraOperationLog.Enqueue(entry);
+            }
+        }
+
+        private string GetCameraOperationLog()
+        {
+            lock (cameraOperationLogLock)
+                return string.Join("\r\n", cameraOperationLog);
         }
 
         private static void ClearSlotImage(CameraSlot slot)
@@ -787,6 +1030,7 @@ namespace WebcamWindows
             try
             {
                 trayContextMenu.Enabled = false;
+                InvalidateVideoFormatCache();
                 availableWebcams = await Task.Run(GetWebcamNames);
                 if (isDisposing || IsDisposed)
                     return;
@@ -815,17 +1059,26 @@ namespace WebcamWindows
         {
             string Describe(CameraSlot slot)
             {
-                string state = slot.Session?.State.ToString() ?? "Not running";
+                string state = slot.Session?.State.ToString() ??
+                    (slot.Stopping.IsCompleted ? "Stopped" : "Stopping (native operation may be blocked)");
                 string error = slot.Session?.Error;
                 Size resolution = slot.Session?.Resolution ?? slot.PreferredResolution;
                 return $"{slot.DeviceName ?? "(not selected)"}\r\n" +
                     $"  State: {state}\r\n  Resolution: {resolution.Width}x{resolution.Height}\r\n" +
+                    (slot.Session == null ? "" :
+                        $"  Requested backend: {slot.Session.BackendName}\r\n" +
+                        $"  FPS target/set/reported/measured: {captureFrameRate:F0}/{slot.Session.FrameRateRequestAccepted}/" +
+                        $"{slot.Session.FramesPerSecond:F1}/{slot.Session.MeasuredFramesPerSecond:F1}\r\n" +
+                        $"  Frames captured/taken/presented/replaced: {slot.Session.FramesCaptured}/{slot.Session.FramesTaken}/{slot.Session.FramesPresented}/{slot.Session.FramesReplaced}\r\n" +
+                        $"  Last capture+conversion: {slot.Session.LastReadMilliseconds:F1} ms\r\n" +
+                        $"  Last frame age: {slot.Session.TimeSinceLastFrame.TotalMilliseconds:F0} ms\r\n") +
                     (string.IsNullOrEmpty(error) ? "" : $"  Error: {error}\r\n");
             }
 
             ShowDiagnosticsDialog("=== TWO-CAMERA DIAGNOSTICS ===\r\n\r\n" +
                 $"Primary: {Describe(primarySlot)}\r\nSecondary: {Describe(secondarySlot)}\r\n" +
                 $"Available cameras: {cameraDevices.Count}\r\nLayout: {layoutMode}\r\n" +
+                $"Recent local camera operations:\r\n{GetCameraOperationLog()}\r\n\r\n" +
                 $"OpenCV: {OpenCvSharp.Cv2.GetVersionString()}\r\nOS: {Environment.OSVersion}");
             var choice = MessageBox.Show("Show detailed formats for the primary camera? Select No for the secondary camera.",
                 "Detailed Formats", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
@@ -834,7 +1087,7 @@ namespace WebcamWindows
             CameraSlot selected = choice == DialogResult.Yes ? primarySlot : secondarySlot;
             int index = FindDeviceIndex(selected.DeviceId, selected.DeviceName);
             if (index >= 0)
-                ShowDetailedVideoFormats(cameraDevices[index].CaptureIndex);
+                ShowDetailedVideoFormats(cameraDevices[index]);
             else
                 MessageBox.Show("The selected camera is not available.", "Detailed Formats",
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -846,9 +1099,8 @@ namespace WebcamWindows
             StopSlot(secondarySlot);
         }
 
-        private void LoadDualSettings(JsonElement root)
+        private void ApplyDualSettings(DualViewerSettings settings)
         {
-            DualViewerSettings settings = DualViewerSettings.Read(root);
             savedPrimaryDeviceId = settings.PrimaryDeviceId;
             secondarySlot.DeviceId = settings.SecondaryDeviceId;
             secondarySlot.DeviceName = settings.SecondaryName;

@@ -11,6 +11,28 @@ namespace WebcamWindows.Tests
 {
     public class CameraSessionTests
     {
+        [Theory]
+        [InlineData(1)]
+        [InlineData(15)]
+        [InlineData(30)]
+        [InlineData(60)]
+        [InlineData(120)]
+        public void FrameRateAcceptsSupportedBounds(double frameRate)
+        {
+            Assert.Equal(frameRate, CameraSession.NormalizeFrameRate(frameRate));
+        }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(-1)]
+        [InlineData(120.1)]
+        [InlineData(double.NaN)]
+        [InlineData(double.PositiveInfinity)]
+        public void FrameRateRejectsInvalidValues(double frameRate)
+        {
+            Assert.Throws<ArgumentOutOfRangeException>(() => CameraSession.NormalizeFrameRate(frameRate));
+        }
+
         [Fact]
         public async Task FailureOfOneSessionDoesNotStopTheOther()
         {
@@ -51,9 +73,14 @@ namespace WebcamWindows.Tests
                 capture.Add(Color.Blue);
                 Assert.True(SpinWait.SpinUntil(() => capture.ReadAttempts >= 3, TimeSpan.FromSeconds(5)));
                 Assert.ThrowsAny<Exception>(() => capture.FirstFrame.GetPixel(0, 0));
+                Assert.Equal(2, session.FramesCaptured);
+                Assert.Equal(1, session.FramesReplaced);
                 using Bitmap frame = session.TakeLatestFrame();
                 Assert.NotNull(frame);
                 Assert.Equal(Color.Blue.ToArgb(), frame.GetPixel(0, 0).ToArgb());
+                Assert.Equal(1, session.FramesTaken);
+                session.MarkFramePresented();
+                Assert.Equal(1, session.FramesPresented);
                 Assert.Null(session.TakeLatestFrame());
                 Task stopping = session.StopAsync();
                 capture.Finish();

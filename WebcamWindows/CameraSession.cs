@@ -24,17 +24,24 @@ namespace WebcamWindows
         System.Drawing.Size Resolution { get; }
         IReadOnlyList<System.Drawing.Size> SupportedResolutions { get; }
         bool TryRead(out Bitmap frame);
+        double FramesPerSecond => 0;
+        string BackendName => "unknown";
+        bool FrameRateRequestAccepted => false;
     }
 
     internal sealed class OpenCvCameraCapture : ICameraCapture
     {
         internal const string CameraHelp = "Check Windows camera and desktop app permissions, make sure the camera is connected and not in use by another app, then refresh or reselect it to retry.";
         private readonly VideoCapture capture;
+        private readonly Mat frameBuffer = new Mat();
+        private readonly string backendName;
+        private bool frameRateRequestAccepted;
 
         public OpenCvCameraCapture(int deviceIndex, System.Drawing.Size? requestedResolution,
-            VideoCaptureAPIs backend, bool detectFallbackResolutions)
+            VideoCaptureAPIs backend, bool detectFallbackResolutions, double requestedFrameRate = 30)
         {
             capture = new VideoCapture();
+            backendName = backend.ToString();
             try
             {
                 if (!capture.Open(deviceIndex, backend))
@@ -42,7 +49,6 @@ namespace WebcamWindows
                     throw new InvalidOperationException($"The camera could not be opened. {CameraHelp}");
                 }
 
-                capture.Set(VideoCaptureProperties.Fps, 30);
                 SupportedResolutions = detectFallbackResolutions
                     ? GetFallbackResolutions(capture) : Array.Empty<System.Drawing.Size>();
                 if (SupportedResolutions.Count > 0 &&
@@ -56,6 +62,10 @@ namespace WebcamWindows
                     capture.Set(VideoCaptureProperties.FrameHeight, requestedResolution.Value.Height);
                 }
 
+                frameRateRequestAccepted = capture.Set(VideoCaptureProperties.Fps, requestedFrameRate);
+                if (!frameRateRequestAccepted)
+                    Debug.WriteLine($"Camera driver did not accept the requested {requestedFrameRate:F0} FPS.");
+
                 Resolution = new System.Drawing.Size(
                     (int)capture.Get(VideoCaptureProperties.FrameWidth),
                     (int)capture.Get(VideoCaptureProperties.FrameHeight));
@@ -63,11 +73,15 @@ namespace WebcamWindows
             catch
             {
                 capture.Dispose();
+                frameBuffer.Dispose();
                 throw;
             }
         }
 
         public System.Drawing.Size Resolution { get; }
+        public double FramesPerSecond => capture.Get(VideoCaptureProperties.Fps);
+        public string BackendName => backendName;
+        public bool FrameRateRequestAccepted => frameRateRequestAccepted;
         public IReadOnlyList<System.Drawing.Size> SupportedResolutions { get; }
 
         internal static List<System.Drawing.Size> GetFallbackResolutions(VideoCapture capture)
@@ -114,22 +128,26 @@ namespace WebcamWindows
 
         public bool TryRead(out Bitmap frame)
         {
-            using (var mat = new Mat())
+            if (!capture.Read(frameBuffer) || frameBuffer.Empty())
             {
-                if (!capture.Read(mat) || mat.Empty())
-                {
-                    frame = null;
-                    return false;
-                }
-
-                frame = BitmapConverter.ToBitmap(mat);
-                return true;
+                frame = null;
+                return false;
             }
+
+            frame = BitmapConverter.ToBitmap(frameBuffer);
+            return true;
         }
 
         public void Dispose()
         {
-            capture.Dispose();
+            try
+            {
+                frameBuffer.Dispose();
+            }
+            finally
+            {
+                capture.Dispose();
+            }
         }
     }
 
@@ -143,23 +161,39 @@ namespace WebcamWindows
         private CameraSessionState state = CameraSessionState.Starting;
         private string error;
         private System.Drawing.Size resolution;
+        private double framesPerSecond;
+        private string backendName = "unknown";
+        private bool frameRateRequestAccepted;
+        private double measuredFramesPerSecond;
+        private double lastReadMilliseconds;
+        private long framesCaptured;
+        private long framesReplaced;
+        private long framesTaken;
+        private long framesPresented;
+        private long fpsSampleStart;
+        private long fpsSampleFrames;
+        private readonly TimeSpan frameInterval;
         private IReadOnlyList<System.Drawing.Size> supportedResolutions = Array.Empty<System.Drawing.Size>();
         private long lastFrameTimestamp = Stopwatch.GetTimestamp();
         private bool stopRequested;
         private bool disposed;
 
         public CameraSession(int deviceIndex, System.Drawing.Size? requestedResolution,
-            VideoCaptureAPIs backend, bool detectFallbackResolutions)
-            : this(() => new OpenCvCameraCapture(deviceIndex, requestedResolution, backend, detectFallbackResolutions))
+            VideoCaptureAPIs backend, bool detectFallbackResolutions, double requestedFrameRate = 30)
+            : this(() => new OpenCvCameraCapture(deviceIndex, requestedResolution, backend,
+                detectFallbackResolutions, NormalizeFrameRate(requestedFrameRate)), requestedFrameRate)
         {
         }
 
-        internal CameraSession(Func<ICameraCapture> openCapture)
+        internal CameraSession(Func<ICameraCapture> openCapture, double requestedFrameRate = 30)
         {
             ArgumentNullException.ThrowIfNull(openCapture);
+            frameInterval = TimeSpan.FromSeconds(1d / NormalizeFrameRate(requestedFrameRate));
             worker = Task.Factory.StartNew(() => CaptureLoop(openCapture),
                 CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         }
+
+        public Task Completion => worker;
 
         public CameraSessionState State
         {
@@ -174,6 +208,51 @@ namespace WebcamWindows
         public System.Drawing.Size Resolution
         {
             get { lock (sync) return resolution; }
+        }
+
+        public double FramesPerSecond
+        {
+            get { lock (sync) return framesPerSecond; }
+        }
+
+        public string BackendName
+        {
+            get { lock (sync) return backendName; }
+        }
+
+        public bool FrameRateRequestAccepted
+        {
+            get { lock (sync) return frameRateRequestAccepted; }
+        }
+
+        public double MeasuredFramesPerSecond
+        {
+            get { lock (sync) return measuredFramesPerSecond; }
+        }
+
+        public double LastReadMilliseconds
+        {
+            get { lock (sync) return lastReadMilliseconds; }
+        }
+
+        public long FramesCaptured
+        {
+            get { lock (sync) return framesCaptured; }
+        }
+
+        public long FramesReplaced
+        {
+            get { lock (sync) return framesReplaced; }
+        }
+
+        public long FramesTaken
+        {
+            get { lock (sync) return framesTaken; }
+        }
+
+        public long FramesPresented
+        {
+            get { lock (sync) return framesPresented; }
         }
 
         public IReadOnlyList<System.Drawing.Size> SupportedResolutions
@@ -197,8 +276,16 @@ namespace WebcamWindows
             {
                 Bitmap frame = latestFrame;
                 latestFrame = null;
+                if (frame != null)
+                    framesTaken++;
                 return frame;
             }
+        }
+
+        public void MarkFramePresented()
+        {
+            lock (sync)
+                framesPresented++;
         }
 
         public Task StopAsync()
@@ -247,6 +334,10 @@ namespace WebcamWindows
                     lock (sync)
                     {
                         resolution = capture.Resolution;
+                        framesPerSecond = capture.FramesPerSecond;
+                        backendName = capture.BackendName;
+                        frameRateRequestAccepted = capture.FrameRateRequestAccepted;
+                        fpsSampleStart = Stopwatch.GetTimestamp();
                         supportedResolutions = capture.SupportedResolutions.ToArray();
                         if (!stopRequested)
                         {
@@ -260,6 +351,8 @@ namespace WebcamWindows
                     {
                         long start = Stopwatch.GetTimestamp();
                         bool success = capture.TryRead(out Bitmap frame);
+                        long completedRead = Stopwatch.GetTimestamp();
+                        double readMilliseconds = Stopwatch.GetElapsedTime(start, completedRead).TotalMilliseconds;
                         if (cancellation.IsCancellationRequested)
                         {
                             frame?.Dispose();
@@ -280,22 +373,35 @@ namespace WebcamWindows
                         failures = 0;
                         lock (sync)
                         {
+                            lastReadMilliseconds = readMilliseconds;
+                            framesCaptured++;
+                            fpsSampleFrames++;
+                            TimeSpan sampleDuration = Stopwatch.GetElapsedTime(fpsSampleStart, completedRead);
+                            if (sampleDuration >= TimeSpan.FromSeconds(1))
+                            {
+                                measuredFramesPerSecond = fpsSampleFrames / sampleDuration.TotalSeconds;
+                                fpsSampleFrames = 0;
+                                fpsSampleStart = completedRead;
+                            }
                             if (stopRequested)
                             {
                                 frame.Dispose();
                             }
                             else
                             {
+                                if (latestFrame != null)
+                                    framesReplaced++;
                                 latestFrame?.Dispose();
                                 latestFrame = frame;
                                 lastFrameTimestamp = Stopwatch.GetTimestamp();
                             }
                         }
 
-                        TimeSpan remaining = TimeSpan.FromMilliseconds(33) - Stopwatch.GetElapsedTime(start);
+                        TimeSpan remaining = frameInterval - Stopwatch.GetElapsedTime(start);
                         if (remaining > TimeSpan.Zero && cancellation.Token.WaitHandle.WaitOne(remaining))
                             break;
                     }
+
                 }
             }
             catch (Exception ex)
@@ -317,6 +423,13 @@ namespace WebcamWindows
                         state = CameraSessionState.Stopped;
                 }
             }
+        }
+
+        internal static double NormalizeFrameRate(double framesPerSecond)
+        {
+            if (!double.IsFinite(framesPerSecond) || framesPerSecond < 1 || framesPerSecond > 120)
+                throw new ArgumentOutOfRangeException(nameof(framesPerSecond), "Frame rate must be between 1 and 120 FPS.");
+            return framesPerSecond;
         }
     }
 }

@@ -82,6 +82,29 @@ namespace WebcamWindows.Tests
 
             try
             {
+                SetField(form, "isWebcamEnabled", true);
+                object secondarySlotForSingle = Field<object>(form, "secondarySlot");
+                SetField(secondarySlotForSingle, "DeviceId", "first");
+                SetField(secondarySlotForSingle, "DeviceName", "First");
+                Assert.True((bool)Invoke(form, "StartWebcam", 0));
+                await WaitUntil(() => captures.ContainsKey(0));
+                captures[0].Add(Color.Yellow);
+                object primarySlotForSingle = Field<object>(form, "primarySlot");
+                await WaitUntil(() =>
+                {
+                    CameraSession activeSession = Field<CameraSession>(primarySlotForSingle, "Session");
+                    return activeSession != null && activeSession.FramesPresented > 0;
+                });
+                Assert.NotNull(Field<Panel>(form, "videoPanel").BackgroundImage);
+                CameraSession singleSession = Field<CameraSession>(primarySlotForSingle, "Session");
+                Assert.True(singleSession.FramesCaptured > 0);
+                Assert.True(singleSession.FramesPresented > 0);
+                Invoke(form, "StopWebcam");
+                captures[0].Finish();
+                await Field<Task>(primarySlotForSingle, "Stopping").WaitAsync(TimeSpan.FromSeconds(5));
+                SetField(secondarySlotForSingle, "DeviceId", null);
+                SetField(secondarySlotForSingle, "DeviceName", null);
+
                 Invoke(form, "HandleSingleCameraReadResult", false);
                 Invoke(form, "HandleSingleCameraReadResult", false);
                 Invoke(form, "HandleSingleCameraReadResult", true);

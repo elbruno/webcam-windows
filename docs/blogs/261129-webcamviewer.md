@@ -1,5 +1,7 @@
 # 📷 Two cameras, one window: Webcam Viewer 0.5 for New Year, New Bot
 
+> Update: [version 0.6](https://github.com/elbruno/webcam-windows/releases/tag/v0.6) adds safer background capture, FPS options, and expanded diagnostics. The original 0.5 story follows.
+
 Hi!
 
 Sometimes, the missing piece in a robot demo is not another AI model. It is a simple way to show what is happening on the desk. 🤖
@@ -45,7 +47,7 @@ I also added recovery for failed resolution changes in single-camera mode. The a
 
 ## Give it a try
 
-Download [version 0.5](https://github.com/elbruno/webcam-windows/releases/tag/v0.5), extract **all files**, and run `WebcamWindows.exe`. You need the **.NET 10 Desktop Runtime for Windows x64**.
+Download the self-contained [WebcamWindows.exe from version 0.6](https://github.com/elbruno/webcam-windows/releases/download/v0.6/WebcamWindows.exe), copy it to a writable folder, and run it on Windows x64. No separate .NET runtime installation is needed.
 
 Right-click the video area, select **Camera Mode → Two cameras**, choose your primary and secondary cameras, then select **Camera Layout → Picture-in-picture**.
 
@@ -53,11 +55,12 @@ To build your own copy:
 
 ```powershell
 dotnet publish .\WebcamWindows\WebcamWindows.csproj `
-  -c Release -r win-x64 --self-contained false `
-  -o .\publish\WebcamViewer-0.5
+  -c Release -r win-x64 --self-contained true `
+  -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
+  -o .\publish\WebcamViewer-0.6
 ```
 
-I tested side-by-side and picture-in-picture with a Sony ZV-E10 and a USB camera. Both views worked nicely, and 23 automated tests pass.
+I tested the version 0.5 side-by-side and picture-in-picture layouts with a Sony ZV-E10 and a USB camera. Version 0.6 is covered by simulated tests but still needs a physical-camera retest.
 
 A small tool, but a useful addition to the [New Year, New Bot](http://aka.ms/newyearnewbot) demos!
 

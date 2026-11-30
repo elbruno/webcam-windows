@@ -2,7 +2,7 @@
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-blue.svg)](https://microsoft.com/windows)
 [![Target Framework](https://img.shields.io/badge/.NET-10.0%20WinForms-purple.svg)](https://dotnet.microsoft.com/)
-[![Version](https://img.shields.io/badge/Version-0.5-green.svg)](https://github.com/elbruno/webcam-windows/releases/tag/v0.5)
+[![Version](https://img.shields.io/badge/Version-0.6-green.svg)](https://github.com/elbruno/webcam-windows/releases/tag/v0.6)
 [![License](https://img.shields.io/badge/License-MIT-orange.svg)](LICENSE)
 
 A tiny Windows tray application that shows one or two webcams in a clean, resizable window, including picture-in-picture.
@@ -12,7 +12,17 @@ Originally built to use the **Blackmagic ATEM Mini Pro** USB-C output (set to Mu
 
 The app is written in C# using Windows Forms, OpenCvSharp and DirectShow.
 
-## New in 0.5: two cameras, one window
+## New in 0.6: safer camera capture
+
+- Single- and dual-camera capture run on background workers with per-device ownership guards.
+- Choose a 15, 30, or 60 FPS target. The default remains 30 FPS, and the camera driver may not honor the request.
+- Diagnostics show measured and reported FPS, frame counts, capture timing, and recent in-memory camera events.
+- Camera format validation, settings persistence, and cleanup of camera and UI resources have been hardened.
+- The Windows x64 download is a self-contained executable that can be copied without separate application DLLs.
+
+The viewer cannot interrupt a camera driver blocked inside a native operation. It keeps the device reserved and reports a prolonged stop rather than opening it concurrently. FPS diagnostics are estimates and do not guarantee sensor cadence or prevent driver/kernel failures.
+
+## Two cameras, one window
 
 Keep your main camera large and your second angle in a movable, resizable inset, or use side-by-side and vertical layouts.
 
@@ -30,13 +40,13 @@ Keep your main camera large and your second angle in a movable, resizable inset,
 
 ![Main camera with a movable second-camera inset](assets/two-cameras-picture-in-picture.png)
 
-Both layouts were tested with a Sony ZV-E10 and a USB Camera. The USB Camera was reported working at its maximum resolution in two-camera mode. Single-camera resolution recovery is covered by simulated tests and still needs a hardware retest.
+Both layouts were tested in version 0.5 with a Sony ZV-E10 and a USB Camera. Version 0.6 has simulated test coverage but still needs a physical-camera retest.
 
 ## Download and run
 
-Download the Windows x64 ZIP from [release 0.5](https://github.com/elbruno/webcam-windows/releases/tag/v0.5), extract **all files** into a folder, and run `WebcamWindows.exe`.
+Download [WebcamWindows.exe from release 0.6](https://github.com/elbruno/webcam-windows/releases/download/v0.6/WebcamWindows.exe), copy it to a writable folder, and run it on Windows x64.
 
-Install the [.NET 10 Desktop Runtime for Windows x64](https://dotnet.microsoft.com/download/dotnet/10.0) first. The download is framework-dependent, not a self-contained runtime.
+The executable includes the .NET runtime and native application dependencies. Native files are extracted to the user's temporary directory when needed. Settings are saved next to the executable as `WebcamWindows.json`.
 
 Right-click the video area or tray icon to select `Camera Mode`. For two cameras, choose `Primary Camera`, `Secondary Camera`, and `Camera Layout`. In picture-in-picture mode, drag the inset to move it or its bottom-right corner to resize it.
 
@@ -88,6 +98,7 @@ So this project is a minimal viewer that:
     - `Select Webcam`
     - `Resolution`
     - `Camera Mode`, plus `Camera Layout` and primary and secondary camera and resolution menus in two-camera mode
+    - `Camera Frame Rate`
     - `Refresh Webcams`
     - `Enable / Disable Webcam`
     - `Background Color`
@@ -139,13 +150,17 @@ dotnet test WebcamWindows.sln
 
 The camera session tests use simulated captures and do not access physical cameras.
 
-Create a copy-ready Release folder:
+For the two-camera lifecycle review, prioritized reliability fixes, FPS/memory options, and hardware qualification plan, see the [performance, security, and stability audit](docs/audits/2026-11-29-performance-security-stability.md). The audit does not establish the application as the cause of a Windows blue screen.
+
+Create the self-contained Windows x64 executable:
 
 ```powershell
-dotnet publish .\WebcamWindows\WebcamWindows.csproj -c Release -r win-x64 --self-contained false -o .\publish\WebcamViewer-0.5
+dotnet publish .\WebcamWindows\WebcamWindows.csproj -c Release -r win-x64 --self-contained true `
+  -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
+  -o .\publish\WebcamViewer-0.6
 ```
 
-Copy the entire output folder, including the native OpenCV DLLs. Build outputs and local camera settings are not committed to Git; the published ZIP is provided as a release asset.
+Copy `publish\WebcamViewer-0.6\WebcamWindows.exe` to a writable folder. Build outputs and local camera settings are not committed to Git; the executable is provided as a release asset.
 
 ## Limitations / Notes
 
