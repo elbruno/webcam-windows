@@ -330,7 +330,7 @@ namespace WebcamWindows.Tests
             private int waiting;
             public FakeCapture(Size resolution) => Resolution = resolution;
             public Size Resolution { get; }
-            public IReadOnlyList<Size> SupportedResolutions =>
+            public IReadOnlyList<Size> SupportedResolutions { get; } =
                 new[] { new Size(320, 240), new Size(640, 480) };
             public bool IsWaiting => Volatile.Read(ref waiting) != 0 && frames.Count == 0;
             public void Add(Color color) => frames.Add(color);

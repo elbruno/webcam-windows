@@ -1,7 +1,7 @@
 # Webcam Viewer (WebcamWindows)
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-blue.svg)](https://microsoft.com/windows)
-[![Target Framework](https://img.shields.io/badge/.NET-10.0%20WinForms-purple.svg)](https://dotnet.microsoft.com/)
+[![Target Framework](https://img.shields.io/badge/.NET-11.0%20WinForms-purple.svg)](https://dotnet.microsoft.com/)
 [![Version](https://img.shields.io/badge/Version-0.6-green.svg)](https://github.com/elbruno/webcam-windows/releases/tag/v0.6)
 [![License](https://img.shields.io/badge/License-MIT-orange.svg)](LICENSE)
 
@@ -45,6 +45,8 @@ Both layouts were tested in version 0.5 with a Sony ZV-E10 and a USB Camera. Ver
 ## Download and run
 
 Download [WebcamWindows.exe from release 0.6](https://github.com/elbruno/webcam-windows/releases/download/v0.6/WebcamWindows.exe), copy it to a writable folder, and run it on Windows x64.
+
+Release 0.6 was built with .NET 10. The current source and the development build instructions below use .NET 11.
 
 The executable includes the .NET runtime and native application dependencies. Native files are extracted to the user's temporary directory when needed. Settings are saved next to the executable as `WebcamWindows.json`.
 
@@ -138,17 +140,19 @@ So this project is a minimal viewer that:
 - **Language / UI**: C# + Windows Forms  
 - **Video capture**: OpenCvSharp  
 - **Device & format enumeration**: DirectShowLib  
-- **Target OS**: Windows (10/11 recommended)
+- **Target OS**: Windows x64 (10/11 recommended); .NET 11 requires an x86-64-v2 CPU, including SSE4.2 and POPCNT support
 
 ## Development
 
-Build and run the automated tests on Windows with the .NET 10 SDK:
+Build and run the automated tests on Windows with the .NET 11 SDK:
 
 ```powershell
 dotnet test WebcamWindows.sln
 ```
 
 The camera session tests use simulated captures and do not access physical cameras.
+
+The app opts in to .NET 11 runtime async. The publish profile also uses non-composite ReadyToRun compilation to precompile application code while retaining the tiered JIT. This is not Native AOT: Windows Forms does not support the trimming required by Native AOT. Neither option guarantees higher camera FPS; camera and driver performance must be measured on the target hardware.
 
 For the two-camera lifecycle review, prioritized reliability fixes, FPS/memory options, and hardware qualification plan, see the [performance, security, and stability audit](docs/audits/2026-11-29-performance-security-stability.md). The audit does not establish the application as the cause of a Windows blue screen.
 
@@ -157,10 +161,11 @@ Create the self-contained Windows x64 executable:
 ```powershell
 dotnet publish .\WebcamWindows\WebcamWindows.csproj -c Release -r win-x64 --self-contained true `
   -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
-  -o .\publish\WebcamViewer-0.6
+  -p:PublishReadyToRun=true -p:PublishReadyToRunComposite=false `
+  -o .\publish\WebcamViewer-net11
 ```
 
-Copy `publish\WebcamViewer-0.6\WebcamWindows.exe` to a writable folder. Build outputs and local camera settings are not committed to Git; the executable is provided as a release asset.
+Copy `publish\WebcamViewer-net11\WebcamWindows.exe` to a writable folder. Build outputs and local camera settings are not committed to Git. The existing release asset remains the .NET 10 build of version 0.6.
 
 ## Limitations / Notes
 

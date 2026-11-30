@@ -2,11 +2,12 @@
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net10.0-windows</TargetFramework>
+    <TargetFramework>net11.0-windows</TargetFramework>
     <Version>0.6.0</Version>
     <Nullable>disable</Nullable>
     <UseWindowsForms>true</UseWindowsForms>
     <ImplicitUsings>disable</ImplicitUsings>
+    <Features>runtime-async=on</Features>
     <PlatformTarget>AnyCPU</PlatformTarget>
     <ApplicationIcon>webcam_78357.ico</ApplicationIcon>
     <StartupObject>WebcamWindows.Program</StartupObject>

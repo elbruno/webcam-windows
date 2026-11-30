@@ -33,7 +33,7 @@ Side-by-side is another handy option when both camera angles deserve equal space
 
 ## A little C# behind the scenes
 
-The app uses **.NET 10, Windows Forms, OpenCvSharp, and DirectShow**. The layout menu is deliberately simple:
+Versions 0.5 and 0.6 use **.NET 10, Windows Forms, OpenCvSharp, and DirectShow**. The current source targets .NET 11. The layout menu is deliberately simple:
 
 ```csharp
 AddLayoutItem(layout, "Side by side", CameraLayoutMode.SideBySide);
@@ -51,13 +51,14 @@ Download the self-contained [WebcamWindows.exe from version 0.6](https://github.
 
 Right-click the video area, select **Camera Mode → Two cameras**, choose your primary and secondary cameras, then select **Camera Layout → Picture-in-picture**.
 
-To build your own copy:
+To build the current .NET 11 source with the .NET 11 SDK:
 
 ```powershell
 dotnet publish .\WebcamWindows\WebcamWindows.csproj `
   -c Release -r win-x64 --self-contained true `
   -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
-  -o .\publish\WebcamViewer-0.6
+  -p:PublishReadyToRun=true -p:PublishReadyToRunComposite=false `
+  -o .\publish\WebcamViewer-net11
 ```
 
 I tested the version 0.5 side-by-side and picture-in-picture layouts with a Sony ZV-E10 and a USB camera. Version 0.6 is covered by simulated tests but still needs a physical-camera retest.
