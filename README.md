@@ -193,6 +193,8 @@ The app opts in to .NET 11 runtime async. The publish profile also uses non-comp
 
 For the two-camera lifecycle review, prioritized reliability fixes, FPS/memory options, and hardware qualification plan, see the [performance, security, and stability audit](docs/audits/2026-11-29-performance-security-stability.md). The audit does not establish the application as the cause of a Windows blue screen.
 
+The [WinUI 3 and Native AOT migration plan](docs/plans/winui-native-aot-migration.md) describes a proposed C# Media Foundation/Direct3D replacement, efficiency profiles, and portable deployment. It is not implemented; the current WinForms application remains the default until functional and measured resource-use gates pass.
+
 Create the self-contained Windows x64 executable:
 
 ```powershell
