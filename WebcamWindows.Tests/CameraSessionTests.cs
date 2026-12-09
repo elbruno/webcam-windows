@@ -2,6 +2,8 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Drawing.Imaging;
+using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using WebcamWindows;
@@ -11,6 +13,79 @@ namespace WebcamWindows.Tests
 {
     public class CameraSessionTests
     {
+        [Fact]
+        public void CropsBeforeConversionAndNeverUpscalesTheSource()
+        {
+            using var source = new OpenCvSharp.Mat(80, 120, OpenCvSharp.MatType.CV_8UC3, new OpenCvSharp.Scalar(0, 0, 255));
+            using (var blue = new OpenCvSharp.Mat(source, new OpenCvSharp.Rect(40, 20, 40, 40)))
+                blue.SetTo(new OpenCvSharp.Scalar(255, 0, 0));
+            using var resized = new OpenCvSharp.Mat();
+            using var pool = new CameraBitmapPool();
+            var view = new CameraViewSettings { X = 1d / 3, Y = 0.25, Width = 1d / 3, Height = 0.5 };
+            Bitmap bitmap = OpenCvCameraCapture.ConvertFrame(source, resized, view, new Size(400, 400), pool);
+            Assert.Equal(new Size(40, 40), bitmap.Size);
+            Assert.Equal(Color.Blue.ToArgb(), bitmap.GetPixel(0, 0).ToArgb());
+            pool.Return(bitmap);
+            Bitmap smaller = OpenCvCameraCapture.ConvertFrame(source, resized, view, new Size(20, 10), pool);
+            Assert.Equal(new Size(10, 10), smaller.Size);
+            Assert.Equal(Color.Blue.ToArgb(), smaller.GetPixel(0, 0).ToArgb());
+            pool.Return(smaller);
+        }
+
+        [Fact]
+        public void BitmapPoolBoundsOwnershipAndRetiresOutstandingFramesSafely()
+        {
+            var pool = new CameraBitmapPool();
+            Bitmap first = pool.Rent(new Size(10, 10), PixelFormat.Format24bppRgb);
+            Bitmap second = pool.Rent(new Size(10, 10), PixelFormat.Format24bppRgb);
+            Bitmap third = pool.Rent(new Size(10, 10), PixelFormat.Format24bppRgb);
+            Assert.Null(pool.Rent(new Size(10, 10), PixelFormat.Format24bppRgb));
+            pool.Return(second);
+            Assert.Throws<InvalidOperationException>(() => pool.Return(second));
+            Assert.Same(second, pool.Rent(new Size(10, 10), PixelFormat.Format24bppRgb));
+            pool.Return(second);
+            Bitmap resized = pool.Rent(new Size(20, 20), PixelFormat.Format24bppRgb);
+            Assert.NotSame(second, resized);
+            first.SetPixel(0, 0, Color.Blue);
+            pool.Return(resized);
+            pool.Dispose();
+            Assert.Equal(Color.Blue.ToArgb(), first.GetPixel(0, 0).ToArgb());
+            pool.Return(first);
+            pool.Return(third);
+            Assert.ThrowsAny<Exception>(() => first.GetPixel(0, 0));
+        }
+
+        [Fact]
+        public async Task PreviewPacingSkipsConversionWithoutReopeningOrQueuingStaleFrames()
+        {
+            var capture = new PreviewCapture();
+            await using var session = new CameraSession(() => capture, 120);
+            session.ConfigurePreview(new CameraViewSettings { PreviewFrameRate = 15 }, new Size(20, 20));
+            var sample = Stopwatch.StartNew();
+            long firstConverted = 0;
+            while (session.FramesCaptured < 50)
+            {
+                Assert.True(sample.Elapsed < TimeSpan.FromSeconds(5));
+                Bitmap frame = session.TakeLatestFrame();
+                if (frame != null)
+                {
+                    Assert.InRange(capture.Reads - frame.GetPixel(0, 0).R, 0, 12);
+                    session.MarkFramePresented();
+                    session.ReturnFrame(frame);
+                }
+                firstConverted = session.FramesConverted;
+                await Task.Delay(2);
+            }
+            Assert.True(firstConverted < session.FramesCaptured / 2);
+            Assert.InRange(firstConverted, 2, (long)Math.Ceiling(sample.Elapsed.TotalSeconds * 15) + 1);
+            Assert.InRange(session.BitmapAllocations, 1, 3);
+            Assert.InRange(session.LastPresentedFrameAgeMilliseconds, 0, 100);
+            long before = session.FramesConverted;
+            session.ConfigurePreview(new CameraViewSettings { PreviewFrameRate = 60 }, new Size(20, 20));
+            Assert.True(SpinWait.SpinUntil(() => session.FramesConverted >= before + 5, TimeSpan.FromSeconds(2)));
+            Assert.Equal(CameraSessionState.Running, session.State);
+        }
+
         [Theory]
         [InlineData(1)]
         [InlineData(15)]
@@ -238,6 +313,23 @@ namespace WebcamWindows.Tests
                 Disposed = true;
                 frames.Dispose();
             }
+        }
+
+        private sealed class PreviewCapture : IPreviewCameraCapture
+        {
+            private int reads;
+            public int Reads => Volatile.Read(ref reads);
+            public Size Resolution => new Size(20, 20);
+            public IReadOnlyList<Size> SupportedResolutions => Array.Empty<Size>();
+            public bool ReadSource() { Interlocked.Increment(ref reads); return true; }
+            public Bitmap ConvertFrame(CameraViewSettings view, Size displaySize, CameraBitmapPool pool)
+            {
+                Bitmap bitmap = pool.Rent(Resolution, PixelFormat.Format24bppRgb);
+                if (bitmap != null) bitmap.SetPixel(0, 0, Color.FromArgb(Reads % 256, 0, 0));
+                return bitmap;
+            }
+            public bool TryRead(out Bitmap frame) => throw new InvalidOperationException("The native preview path should be used.");
+            public void Dispose() { }
         }
     }
 }

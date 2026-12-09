@@ -58,7 +58,6 @@ namespace WebcamWindows
         private bool isWebcamEnabled = true;
         private bool isBorderless = false;
         private bool isFullScreen = false;
-        private bool wasDisabledByClose = false;
         private FormBorderStyle originalBorderStyle;
         private FormWindowState originalWindowState;
         private Rectangle originalBounds;
@@ -92,6 +91,8 @@ namespace WebcamWindows
             
             // Initialize timers
             InitializeTimers();
+            InitializeFocusViewer();
+            videoPanel.ContextMenuStrip = trayContextMenu;
             
             // Initialize webcams after form is created
             this.Load += MainForm_Load;
@@ -117,6 +118,8 @@ namespace WebcamWindows
             InitializeDualViewer();
             SetupTrayIcon();
             await InitializeWebcamAsync();
+            viewerLoaded = true;
+            UpdateVisibilitySuspension();
         }
 
         private async Task InitializeWebcamAsync()
@@ -501,7 +504,7 @@ namespace WebcamWindows
             supportedResolutions.Clear();
             ShowSwitchingScreen("STARTING CAMERA...");
             UpdateWindowTitle(device.Name);
-            frameTimer.Start();
+            if (!visibilitySuspended) frameTimer.Start();
             _ = RestartSlotAsync(primarySlot);
             SaveSettings();
             return true;
@@ -523,7 +526,7 @@ namespace WebcamWindows
                 RenderDualViewer();
                 return;
             }
-            if (isDisposing || !isWebcamEnabled)
+            if (isDisposing || !isWebcamEnabled || visibilitySuspended)
                 return;
 
             RenderSlot(primarySlot);
@@ -553,7 +556,7 @@ namespace WebcamWindows
                 {
                     var oldImage = videoPanel.BackgroundImage;
                     videoPanel.BackgroundImage = null;
-                    oldImage?.Dispose();
+                    ReleaseDisplayedFrame(primarySlot, oldImage);
                 }
             }
             catch (Exception ex)
@@ -568,16 +571,11 @@ namespace WebcamWindows
             
             if (this.WindowState == FormWindowState.Minimized)
             {
-                if (isWebcamEnabled)
-                {
-                    wasDisabledByClose = true;
-                    DisableWebcam();
-                }
-
                 this.Hide();
                 trayIcon.Visible = true;
                 trayIcon.ShowBalloonTip(2000, "Webcam Viewer", "Application minimized to tray", ToolTipIcon.Info);
             }
+            UpdateVisibilitySuspension();
         }
 
         // WINDOW TITLE AND STATUS
@@ -657,7 +655,7 @@ namespace WebcamWindows
                     videoPanel.BackgroundImage = statusImage;
                     videoPanel.BackgroundImageLayout = ImageLayout.Center;
                     
-                    oldImage?.Dispose();
+                    ReleaseDisplayedFrame(primarySlot, oldImage);
                 }
             }
             catch (Exception ex)
@@ -682,7 +680,7 @@ namespace WebcamWindows
                 {
                     var oldImage = videoPanel.BackgroundImage;
                     videoPanel.BackgroundImage = null;
-                    oldImage?.Dispose();
+                    ReleaseDisplayedFrame(primarySlot, oldImage);
                 }
             }
             catch (Exception ex)
@@ -700,8 +698,6 @@ namespace WebcamWindows
                 EnableDualViewer();
                 return;
             }
-            if (EnableSingleWhileCameraStops()) return;
-            
             if (!isWebcamEnabled)
             {
                 isWebcamEnabled = true;
@@ -1325,12 +1321,13 @@ namespace WebcamWindows
                     diagnostics += $"Requested backend: {session.BackendName}\r\n";
                     diagnostics += $"Requested FPS: {captureFrameRate:F0}\r\n";
                     diagnostics += $"Driver accepted FPS request: {session.FrameRateRequestAccepted}\r\n";
-                    diagnostics += $"Reported FPS: {session.FramesPerSecond:F1}\r\n";
+                    diagnostics += $"Reported source FPS: {(session.FramesPerSecond > 0 ? session.FramesPerSecond.ToString("F1") : "unknown")}\r\n";
                     diagnostics += $"Measured captured FPS: {session.MeasuredFramesPerSecond:F1}\r\n";
+                    diagnostics += DescribePreviewDiagnostics(primarySlot);
                     diagnostics += $"Frames captured/taken/presented/replaced: {session.FramesCaptured}/" +
                         $"{session.FramesTaken}/{session.FramesPresented}/{session.FramesReplaced}\r\n";
                     diagnostics += $"Last capture+conversion: {session.LastReadMilliseconds:F1} ms\r\n";
-                    diagnostics += $"Last frame age: {session.TimeSinceLastFrame.TotalMilliseconds:F0} ms\r\n";
+                    diagnostics += $"Last native read age: {session.TimeSinceLastFrame.TotalMilliseconds:F0} ms\r\n";
                     if (!string.IsNullOrEmpty(session.Error))
                         diagnostics += $"Capture error: {session.Error}\r\n";
                 }
@@ -1468,7 +1465,8 @@ namespace WebcamWindows
         // WINDOW MODE MANAGEMENT
         private void VideoPanel_DoubleClick(object sender, EventArgs e)
         {
-            if (isFullScreen) return;
+            if (isFullScreen || selectingFocus || draggingFocus ||
+                (layoutMode == CameraLayoutMode.Single && !ViewSettings(primarySlot).IsFullFrame)) return;
             ToggleWindowMode();
         }
 
@@ -1527,12 +1525,7 @@ namespace WebcamWindows
             this.Show();
             this.WindowState = FormWindowState.Normal;
             this.Activate();
-
-            if (wasDisabledByClose)
-            {
-                wasDisabledByClose = false;
-                EnableWebcam();
-            }
+            UpdateVisibilitySuspension();
         }
 
         private void MainForm_MouseDown(object sender, MouseEventArgs e)
@@ -1547,12 +1540,11 @@ namespace WebcamWindows
 
         private void VideoPanel_MouseDown(object sender, MouseEventArgs e)
         {
+            if (e.Button == MouseButtons.Left) videoPanel.Focus();
             if (isDisposing) return;
             
-            if (e.Button == MouseButtons.Right)
-            {
-                trayContextMenu.Show(videoPanel, e.Location);
-            }
+            if (e.Button != MouseButtons.Right)
+                FocusMouseDown(primarySlot, videoPanel, e);
         }
 
         private void MainForm_FormClosing(object sender, FormClosingEventArgs e)
@@ -1562,12 +1554,6 @@ namespace WebcamWindows
                 if (minimizeToTrayEnabled)
                 {
                     e.Cancel = true;
-
-                    if (isWebcamEnabled)
-                    {
-                        wasDisabledByClose = true;
-                        DisableWebcam();
-                    }
 
                     this.Hide();
                     trayIcon.ShowBalloonTip(2000, "Webcam Viewer", "Application minimized to tray", ToolTipIcon.Info);
@@ -1617,7 +1603,7 @@ namespace WebcamWindows
                     
                     if (videoPanel?.BackgroundImage != null)
                     {
-                        videoPanel.BackgroundImage.Dispose();
+                        ReleaseDisplayedFrame(primarySlot, videoPanel.BackgroundImage);
                         videoPanel.BackgroundImage = null;
                     }
                     
@@ -1663,12 +1649,15 @@ namespace WebcamWindows
                     InsetX = insetX,
                     InsetY = insetY,
                     InsetWidth = insetWidth,
-                    CaptureFrameRate = captureFrameRate
+                    CaptureFrameRate = captureFrameRate,
+                    CameraViews = cameraViews
                 };
                 string configPath = settingsFilePath ?? (string.IsNullOrEmpty(Environment.ProcessPath)
                     ? System.IO.Path.Combine(AppContext.BaseDirectory, "WebcamWindows.json") 
                     : System.IO.Path.ChangeExtension(Environment.ProcessPath, ".json"));
                 string json = JsonSerializer.Serialize(settings, SettingsJsonOptions);
+                if (System.Text.Encoding.UTF8.GetByteCount(json) > 64 * 1024)
+                    throw new InvalidDataException("The camera settings exceed the 64 KB safety limit.");
                 string temporaryPath = configPath + $".{Guid.NewGuid():N}.tmp";
                 try
                 {
@@ -1724,6 +1713,7 @@ namespace WebcamWindows
                         if (!double.IsFinite(loadedFrameRate) || loadedFrameRate < 1 || loadedFrameRate > 120)
                             throw new InvalidDataException("The saved frame rate must be between 1 and 120 FPS.");
                         DualViewerSettings dualSettings = DualViewerSettings.Read(root);
+                        var loadedViews = CameraViewSettings.Read(root);
 
                         if (root.TryGetProperty("BackgroundColorArgb", out JsonElement backgroundProp) &&
                             backgroundProp.ValueKind == JsonValueKind.Number &&
@@ -1738,7 +1728,8 @@ namespace WebcamWindows
                             currentResolution = new Size(savedWidth, savedHeight);
                         isWebcamEnabled = loadedEnabled;
                         captureFrameRate = loadedFrameRate;
-                        frameTimer.Interval = Math.Max(1, (int)Math.Round(1000d / captureFrameRate));
+                        cameraViews = loadedViews;
+                        UpdatePreviewTimer();
                         if (loadedFullScreen != isFullScreen)
                             ToggleFullScreen();
                         TopMost = loadedTopMost;

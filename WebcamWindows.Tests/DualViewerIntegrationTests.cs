@@ -18,6 +18,9 @@ namespace WebcamWindows.Tests
     {
         [Fact]
         public async Task ViewerDisplaysIndependentFeedsAndSupportsPictureInPicture()
+            => await RunOnUiThread(ExerciseViewer);
+
+        private static async Task RunOnUiThread(Func<Task> exercise)
         {
             var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var thread = new Thread(() =>
@@ -29,7 +32,7 @@ namespace WebcamWindows.Tests
                     timer.Stop();
                     try
                     {
-                        await ExerciseViewer();
+                        await exercise();
                         completion.TrySetResult();
                     }
                     catch (Exception ex)
@@ -47,7 +50,129 @@ namespace WebcamWindows.Tests
             thread.SetApartmentState(ApartmentState.STA);
             thread.IsBackground = true;
             thread.Start();
-            await completion.Task.WaitAsync(TimeSpan.FromSeconds(20));
+            await completion.Task.WaitAsync(TimeSpan.FromSeconds(45));
+        }
+
+        [Fact]
+        public async Task FocusControlsPersistPerDeviceAndVisibilityDoesNotChangeUserIntent()
+        {
+            await RunOnUiThread(async () =>
+            {
+                string path = Path.Combine(Path.GetTempPath(), $"webcam-focus-test-{Guid.NewGuid():N}.json");
+                using var form = new MainForm(path);
+                var captures = new ConcurrentBag<FakeCapture>();
+                Field<NotifyIcon>(form, "trayIcon").Visible = false;
+                SetField(form, "isLoadingSettings", true);
+                SetField(form, "cameraDevices", new List<CameraDevice>
+                {
+                    new CameraDevice("First", "first", 0, false),
+                    new CameraDevice("Second", "second", 1, false)
+                });
+                SetField(form, "availableWebcams", new List<string> { "First", "Second" });
+                SetField(form, "cameraSessionFactory", new Func<CameraDevice, Size?, bool, CameraSession>((device, size, fallback) =>
+                {
+                    var capture = new FakeCapture(size ?? new Size(640, 480));
+                    captures.Add(capture);
+                    return new CameraSession(() => capture);
+                }));
+                try
+                {
+                    Invoke(form, "StartWebcam", 0);
+                    object slot = Field<object>(form, "primarySlot");
+                    await WaitUntil(() => Field<CameraSession>(slot, "Session")?.State == CameraSessionState.Running);
+                    CameraSession original = Field<CameraSession>(slot, "Session");
+                    Invoke(form, "SetViewSettings", slot,
+                        new CameraViewSettings { X = 0.3, Y = 0.2, Width = 0.3, Height = 0.6, PreviewFrameRate = 15 }, true);
+                    Assert.Same(original, Field<CameraSession>(slot, "Session"));
+                    Panel panel = Field<Panel>(form, "videoPanel");
+                    Rectangle imageBounds = (Rectangle)Invoke(form, "DisplayedImageBounds", slot, panel);
+                    var start = new Point(imageBounds.X + imageBounds.Width / 4, imageBounds.Y + imageBounds.Height / 4);
+                    var end = new Point(imageBounds.X + imageBounds.Width * 3 / 4, imageBounds.Y + imageBounds.Height * 3 / 4);
+                    Invoke(form, "BeginFocusSelection", slot);
+                    Assert.True((bool)Invoke(form, "FocusMouseDown", slot, panel,
+                        new MouseEventArgs(MouseButtons.Left, 1, start.X, start.Y, 0)));
+                    Invoke(form, "FocusMouseUp", slot, panel,
+                        new MouseEventArgs(MouseButtons.Left, 1, end.X, end.Y, 0));
+                    var selected = (CameraViewSettings)Invoke(form, "ViewSettings", slot);
+                    Assert.InRange(selected.Width, 0.149, 0.151);
+                    Assert.InRange(selected.Height, 0.299, 0.301);
+                    Assert.Equal(15, selected.PreviewFrameRate);
+                    Invoke(form, "BeginFocusSelection", slot);
+                    Invoke(form, "CancelFocusGesture");
+                    Assert.Equal(selected, Invoke(form, "ViewSettings", slot));
+                    Invoke(form, "FitWindowToView");
+                    double aspect = (double)selected.SourceRectangle(original.Resolution).Width /
+                        selected.SourceRectangle(original.Resolution).Height;
+                    Assert.InRange(Math.Abs((double)form.ClientSize.Width / form.ClientSize.Height - aspect), 0, 0.005);
+                    Assert.Same(original, Field<CameraSession>(slot, "Session"));
+                    SetField(slot, "DisplayedView", selected with { PreviewFrameRate = 30 });
+                    Rectangle zoomBounds = (Rectangle)Invoke(form, "DisplayedImageBounds", slot, panel);
+                    var wheel = new MouseEventArgs(MouseButtons.None, 0,
+                        zoomBounds.X + zoomBounds.Width / 2, zoomBounds.Y + zoomBounds.Height / 2, 120);
+                    Invoke(form, "FocusMouseWheel", slot, panel, wheel);
+                    Invoke(form, "FocusMouseWheel", slot, panel, wheel);
+                    var zoomed = (CameraViewSettings)Invoke(form, "ViewSettings", slot);
+                    Assert.Equal(15, zoomed.PreviewFrameRate);
+                    Assert.True(zoomed.Width < selected.Width / 1.15);
+                    Invoke(form, "SetViewSettings", slot, selected, true);
+                    Assert.True((bool)Invoke(form, "FocusMouseDown", slot, panel,
+                        new MouseEventArgs(MouseButtons.Left, 1, wheel.X, wheel.Y, 0)));
+                    Invoke(form, "SetViewSettings", slot, selected with { PreviewFrameRate = 10 }, false);
+                    Invoke(form, "FocusMouseMove", slot, panel,
+                        new MouseEventArgs(MouseButtons.Left, 0, wheel.X + 10, wheel.Y, 0));
+                    Assert.Equal(10, ((CameraViewSettings)Invoke(form, "ViewSettings", slot)).PreviewFrameRate);
+                    Invoke(form, "CancelFocusGesture");
+                    Assert.Equal(selected with { PreviewFrameRate = 10 }, Invoke(form, "ViewSettings", slot));
+                    Invoke(form, "BeginFocusSelection", slot);
+                    Invoke(form, "FocusMouseDown", slot, panel,
+                        new MouseEventArgs(MouseButtons.Left, 1, wheel.X, wheel.Y, 0));
+                    Invoke(form, "FocusMouseUp", slot, panel,
+                        new MouseEventArgs(MouseButtons.Left, 1, wheel.X + 10, wheel.Y + 10, 0));
+                    Assert.Equal(10, ((CameraViewSettings)Invoke(form, "ViewSettings", slot)).PreviewFrameRate);
+                    Invoke(form, "SetViewSettings", slot, selected, true);
+                    SetField(slot, "DisplayedView", null);
+                    var menu = Field<ContextMenuStrip>(form, "trayContextMenu");
+                    var previewMenu = menu.Items.OfType<ToolStripMenuItem>().Single(item => item.Text == "Preview Frame Rate");
+                    Assert.True(previewMenu.DropDownItems.OfType<ToolStripMenuItem>().Single(i => i.Text == "10 FPS").Enabled);
+                    SetField(form, "isLoadingSettings", false);
+                    Invoke(form, "SaveSettings");
+                    using (var restored = new MainForm(path))
+                    {
+                        Field<NotifyIcon>(restored, "trayIcon").Visible = false;
+                        Invoke(restored, "LoadSettings");
+                        var views = Field<Dictionary<string, CameraViewSettings>>(restored, "cameraViews");
+                        Assert.Equal(15, views["first"].PreviewFrameRate);
+                        Assert.Equal(selected.Width, views["first"].Width);
+                        Assert.False(views.ContainsKey("second"));
+                    }
+
+                    FakeCapture old = captures.Single();
+                    await WaitUntil(() => old.IsWaiting);
+                    SetField(form, "viewerLoaded", true);
+                    Invoke(form, "UpdateVisibilitySuspension");
+                    Assert.True(Field<bool>(form, "visibilitySuspended"));
+                    Assert.True(Field<bool>(form, "isWebcamEnabled"));
+                    Assert.Null(Field<CameraSession>(slot, "Session"));
+                    Assert.False(Field<Task>(slot, "Stopping").IsCompleted);
+                    Invoke(form, "DisableWebcam");
+                    Assert.False(Field<bool>(form, "isWebcamEnabled"));
+                    old.Finish();
+                    await Field<Task>(slot, "Stopping").WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.Contains("\"IsWebcamEnabled\": false", File.ReadAllText(path));
+
+                    SetField(form, "viewerLoaded", false);
+                    SetField(form, "visibilitySuspended", false);
+                    Invoke(form, "EnableWebcam");
+                    await WaitUntil(() => captures.Count == 2);
+                    Assert.True(Field<bool>(form, "isWebcamEnabled"));
+                    Assert.Equal(15, ((CameraViewSettings)Invoke(form, "ViewSettings", slot)).PreviewFrameRate);
+                }
+                finally
+                {
+                    foreach (FakeCapture capture in captures) capture.Finish();
+                    if (File.Exists(path)) File.Delete(path);
+                }
+            });
         }
 
         private static async Task ExerciseViewer()
@@ -99,6 +224,34 @@ namespace WebcamWindows.Tests
                 CameraSession singleSession = Field<CameraSession>(primarySlotForSingle, "Session");
                 Assert.True(singleSession.FramesCaptured > 0);
                 Assert.True(singleSession.FramesPresented > 0);
+                FakeCapture stoppingCapture = captures[0];
+                await WaitUntil(() => stoppingCapture.IsWaiting);
+                Invoke(form, "DisableWebcam");
+                Assert.False(Field<Task>(primarySlotForSingle, "Stopping").IsCompleted);
+                Invoke(form, "EnableWebcam");
+                Assert.Same(stoppingCapture, captures[0]);
+                stoppingCapture.Finish();
+                await WaitUntil(() => !ReferenceEquals(stoppingCapture, captures[0]));
+                captures[0].Add(Color.Blue);
+                await WaitUntil(() => Field<Panel>(form, "videoPanel").BackgroundImage is Bitmap image &&
+                    image.GetPixel(0, 0).ToArgb() == Color.Blue.ToArgb());
+                FakeCapture switchingCapture = captures[0];
+                await WaitUntil(() => switchingCapture.IsWaiting);
+                Invoke(form, "WebcamMenuItem_Click", 2);
+                await WaitUntil(() => Field<int>(form, "currentDeviceIndex") == 2 &&
+                    Field<bool>(form, "isWebcamEnabled"));
+                Assert.False(captures.ContainsKey(2));
+                switchingCapture.Finish();
+                await WaitUntil(() => captures.ContainsKey(2));
+                captures[2].Add(Color.Green);
+                await WaitUntil(() => Field<Panel>(form, "videoPanel").BackgroundImage is Bitmap image &&
+                    image.GetPixel(0, 0).ToArgb() == Color.Green.ToArgb());
+                Invoke(form, "StopWebcam");
+                captures[2].Finish();
+                await Field<Task>(primarySlotForSingle, "Stopping").WaitAsync(TimeSpan.FromSeconds(5));
+                captures.TryRemove(2, out _);
+                Assert.True((bool)Invoke(form, "StartWebcam", 0));
+                await WaitUntil(() => !ReferenceEquals(switchingCapture, captures[0]));
                 Invoke(form, "StopWebcam");
                 captures[0].Finish();
                 await Field<Task>(primarySlotForSingle, "Stopping").WaitAsync(TimeSpan.FromSeconds(5));
@@ -158,6 +311,27 @@ namespace WebcamWindows.Tests
                 Assert.Equal(firstView.Bottom, secondView.Top);
 
                 await InvokeTask(form, "SetLayoutAsync", CameraLayoutMode.PictureInPicture);
+                var secondaryFocus = new CameraViewSettings { X = 0.25, Y = 0.25, Width = 0.5, Height = 0.5 };
+                Invoke(form, "SetViewSettings", secondary, secondaryFocus, true);
+                Rectangle beforePan = secondView.Bounds;
+                int panX = secondView.Width / 2;
+                int panY = secondView.Height / 2;
+                Invoke(form, "ViewMouseDown", secondary, secondView,
+                    new MouseEventArgs(MouseButtons.Left, 1, panX, panY, 0));
+                Invoke(form, "ViewMouseMove", secondary, secondView,
+                    new MouseEventArgs(MouseButtons.Left, 0, panX + 20, panY, 0));
+                Invoke(form, "FocusMouseUp", secondary, secondView,
+                    new MouseEventArgs(MouseButtons.Left, 1, panX + 20, panY, 0));
+                Assert.Equal(beforePan, secondView.Bounds);
+                Assert.True(((CameraViewSettings)Invoke(form, "ViewSettings", secondary)).X < secondaryFocus.X);
+                Assert.Equal(0.5, ((CameraViewSettings)Invoke(form, "ViewSettings", secondary)).Width);
+                var primaryFocus = (CameraViewSettings)Invoke(form, "ViewSettings", primary);
+                Point wheelPoint = firstView.PointToClient(secondView.PointToScreen(new Point(panX, panY)));
+                var insetWheel = new HandledMouseEventArgs(MouseButtons.None, 0, wheelPoint.X, wheelPoint.Y, 120);
+                Invoke(form, "RouteFocusWheel", firstView, insetWheel);
+                Assert.True(insetWheel.Handled);
+                Assert.Equal(primaryFocus, Invoke(form, "ViewSettings", primary));
+                Assert.True(((CameraViewSettings)Invoke(form, "ViewSettings", secondary)).Width < 0.5);
                 Rectangle original = secondView.Bounds;
                 Invoke(form, "ViewMouseDown", secondary, secondView,
                     new MouseEventArgs(MouseButtons.Left, 1, 15, 15, 0));

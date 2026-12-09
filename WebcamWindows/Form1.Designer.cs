@@ -19,7 +19,7 @@ namespace WebcamWindows
         {
             this.components = new System.ComponentModel.Container();
             System.ComponentModel.ComponentResourceManager resources = new System.ComponentModel.ComponentResourceManager(typeof(MainForm));
-            this.videoPanel = new System.Windows.Forms.Panel();
+            this.videoPanel = new CameraViewPanel();
             this.trayIcon = new System.Windows.Forms.NotifyIcon(this.components);
             this.trayContextMenu = new System.Windows.Forms.ContextMenuStrip(this.components);
             this.SuspendLayout();

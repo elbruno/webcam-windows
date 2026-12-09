@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Imaging;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -29,11 +30,18 @@ namespace WebcamWindows
         bool FrameRateRequestAccepted => false;
     }
 
-    internal sealed class OpenCvCameraCapture : ICameraCapture
+    internal interface IPreviewCameraCapture : ICameraCapture
+    {
+        bool ReadSource();
+        Bitmap ConvertFrame(CameraViewSettings view, System.Drawing.Size displaySize, CameraBitmapPool pool);
+    }
+
+    internal sealed class OpenCvCameraCapture : IPreviewCameraCapture
     {
         internal const string CameraHelp = "Check Windows camera and desktop app permissions, make sure the camera is connected and not in use by another app, then refresh or reselect it to retry.";
         private readonly VideoCapture capture;
         private readonly Mat frameBuffer = new Mat();
+        private readonly Mat resizedBuffer = new Mat();
         private readonly string backendName;
         private bool frameRateRequestAccepted;
 
@@ -56,7 +64,9 @@ namespace WebcamWindows
                 {
                     requestedResolution = SupportedResolutions.OrderBy(r => (long)r.Width * r.Height).First();
                 }
-                if (requestedResolution.HasValue)
+                if (requestedResolution.HasValue &&
+                    ((int)capture.Get(VideoCaptureProperties.FrameWidth) != requestedResolution.Value.Width ||
+                     (int)capture.Get(VideoCaptureProperties.FrameHeight) != requestedResolution.Value.Height))
                 {
                     capture.Set(VideoCaptureProperties.FrameWidth, requestedResolution.Value.Width);
                     capture.Set(VideoCaptureProperties.FrameHeight, requestedResolution.Value.Height);
@@ -74,6 +84,7 @@ namespace WebcamWindows
             {
                 capture.Dispose();
                 frameBuffer.Dispose();
+                resizedBuffer.Dispose();
                 throw;
             }
         }
@@ -128,7 +139,7 @@ namespace WebcamWindows
 
         public bool TryRead(out Bitmap frame)
         {
-            if (!capture.Read(frameBuffer) || frameBuffer.Empty())
+            if (!ReadSource())
             {
                 frame = null;
                 return false;
@@ -138,11 +149,57 @@ namespace WebcamWindows
             return true;
         }
 
+        public bool ReadSource() => capture.Read(frameBuffer) && !frameBuffer.Empty();
+
+        public Bitmap ConvertFrame(CameraViewSettings view, System.Drawing.Size displaySize, CameraBitmapPool pool)
+            => ConvertFrame(frameBuffer, resizedBuffer, view, displaySize, pool);
+
+        internal static Bitmap ConvertFrame(Mat source, Mat resized, CameraViewSettings view,
+            System.Drawing.Size displaySize, CameraBitmapPool pool)
+        {
+            Rectangle rectangle = view.SourceRectangle(new System.Drawing.Size(source.Width, source.Height));
+            using var cropped = new Mat(source, new Rect(rectangle.X, rectangle.Y, rectangle.Width, rectangle.Height));
+            Mat output = cropped;
+            if (displaySize.Width > 0 && displaySize.Height > 0)
+            {
+                double scale = Math.Min(1, Math.Min((double)displaySize.Width / cropped.Width,
+                    (double)displaySize.Height / cropped.Height));
+                // Small reductions cost more than they save; WinForms already scales when painting.
+                if (scale <= 0.5)
+                {
+                    Cv2.Resize(cropped, resized, new OpenCvSharp.Size(
+                        Math.Max(1, (int)Math.Round(cropped.Width * scale)),
+                        Math.Max(1, (int)Math.Round(cropped.Height * scale))), 0, 0, InterpolationFlags.Linear);
+                    output = resized;
+                }
+            }
+            PixelFormat format = output.Channels() switch
+            {
+                1 => PixelFormat.Format8bppIndexed,
+                3 => PixelFormat.Format24bppRgb,
+                4 => PixelFormat.Format32bppArgb,
+                _ => throw new InvalidOperationException("The camera returned an unsupported pixel format.")
+            };
+            Bitmap bitmap = pool.Rent(new System.Drawing.Size(output.Width, output.Height), format);
+            if (bitmap == null) return null;
+            try
+            {
+                BitmapConverter.ToBitmap(output, bitmap);
+                return bitmap;
+            }
+            catch
+            {
+                pool.Return(bitmap);
+                throw;
+            }
+        }
+
         public void Dispose()
         {
             try
             {
                 frameBuffer.Dispose();
+                resizedBuffer.Dispose();
             }
             finally
             {
@@ -172,7 +229,17 @@ namespace WebcamWindows
         private long framesPresented;
         private long fpsSampleStart;
         private long fpsSampleFrames;
-        private readonly TimeSpan frameInterval;
+        private readonly TimeSpan sourceInterval;
+        private readonly CameraBitmapPool bitmapPool = new CameraBitmapPool();
+        private CameraViewSettings previewSettings;
+        private CameraViewSettings latestView;
+        private System.Drawing.Size displaySize;
+        private int previewGeneration;
+        private bool pooledFrames;
+        private long framesConverted;
+        private double lastConversionMilliseconds;
+        private long latestFrameTimestamp;
+        private long takenFrameTimestamp;
         private IReadOnlyList<System.Drawing.Size> supportedResolutions = Array.Empty<System.Drawing.Size>();
         private long lastFrameTimestamp = Stopwatch.GetTimestamp();
         private bool stopRequested;
@@ -188,12 +255,41 @@ namespace WebcamWindows
         internal CameraSession(Func<ICameraCapture> openCapture, double requestedFrameRate = 30)
         {
             ArgumentNullException.ThrowIfNull(openCapture);
-            frameInterval = TimeSpan.FromSeconds(1d / NormalizeFrameRate(requestedFrameRate));
+            sourceInterval = TimeSpan.FromSeconds(1d / NormalizeFrameRate(requestedFrameRate));
+            previewSettings = new CameraViewSettings { PreviewFrameRate = requestedFrameRate };
             worker = Task.Factory.StartNew(() => CaptureLoop(openCapture),
                 CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         }
 
         public Task Completion => worker;
+        public long FramesConverted { get { lock (sync) return framesConverted; } }
+        public long BitmapAllocations { get { lock (sync) return bitmapPool.Allocations; } }
+        public double LastConversionMilliseconds { get { lock (sync) return lastConversionMilliseconds; } }
+        public double LastPresentedFrameAgeMilliseconds { get; private set; }
+
+        public void ConfigurePreview(CameraViewSettings settings, System.Drawing.Size targetSize)
+        {
+            ArgumentNullException.ThrowIfNull(settings);
+            settings = settings.Validate();
+            if (targetSize.Width < 0 || targetSize.Height < 0 || targetSize.Width > 16384 || targetSize.Height > 16384)
+                throw new ArgumentOutOfRangeException(nameof(targetSize));
+            lock (sync)
+            {
+                if (settings == previewSettings && targetSize == displaySize) return;
+                previewSettings = settings;
+                displaySize = targetSize;
+                previewGeneration++;
+                ReturnFrame(latestFrame);
+                latestFrame = null;
+            }
+        }
+
+        public void ReturnFrame(Bitmap frame)
+        {
+            if (frame == null) return;
+            if (pooledFrames) bitmapPool.Return(frame);
+            else frame.Dispose();
+        }
 
         public CameraSessionState State
         {
@@ -269,15 +365,22 @@ namespace WebcamWindows
             }
         }
 
-        // The caller owns the returned bitmap.
+        // Return a presented bitmap with ReturnFrame; native frames belong to this session's bounded pool.
         public Bitmap TakeLatestFrame()
+            => TakeLatestFrame(out _);
+
+        public Bitmap TakeLatestFrame(out CameraViewSettings view)
         {
             lock (sync)
             {
                 Bitmap frame = latestFrame;
+                view = latestView;
                 latestFrame = null;
                 if (frame != null)
+                {
                     framesTaken++;
+                    takenFrameTimestamp = latestFrameTimestamp;
+                }
                 return frame;
             }
         }
@@ -285,7 +388,11 @@ namespace WebcamWindows
         public void MarkFramePresented()
         {
             lock (sync)
+            {
                 framesPresented++;
+                LastPresentedFrameAgeMilliseconds = takenFrameTimestamp == 0 ? 0 :
+                    Stopwatch.GetElapsedTime(takenFrameTimestamp).TotalMilliseconds;
+            }
         }
 
         public Task StopAsync()
@@ -333,6 +440,7 @@ namespace WebcamWindows
 
                     lock (sync)
                     {
+                        pooledFrames = capture is IPreviewCameraCapture;
                         resolution = capture.Resolution;
                         framesPerSecond = capture.FramesPerSecond;
                         backendName = capture.BackendName;
@@ -347,21 +455,25 @@ namespace WebcamWindows
                     }
 
                     int failures = 0;
+                    long nextConversion = 0;
+                    double scheduledRate = 0;
                     while (!cancellation.IsCancellationRequested)
                     {
                         long start = Stopwatch.GetTimestamp();
-                        bool success = capture.TryRead(out Bitmap frame);
+                        Bitmap frame = null;
+                        var previewCapture = capture as IPreviewCameraCapture;
+                        bool success = previewCapture != null ? previewCapture.ReadSource() : capture.TryRead(out frame);
                         long completedRead = Stopwatch.GetTimestamp();
                         double readMilliseconds = Stopwatch.GetElapsedTime(start, completedRead).TotalMilliseconds;
                         if (cancellation.IsCancellationRequested)
                         {
-                            frame?.Dispose();
+                            ReturnFrame(frame);
                             break;
                         }
 
-                        if (!success || frame == null)
+                        if (!success || (previewCapture == null && frame == null))
                         {
-                            frame?.Dispose();
+                            ReturnFrame(frame);
                             if (++failures >= MaximumConsecutiveReadFailures)
                                 throw new InvalidOperationException($"The camera stopped delivering frames. {OpenCvCameraCapture.CameraHelp}");
 
@@ -371,6 +483,10 @@ namespace WebcamWindows
                         }
 
                         failures = 0;
+                        CameraViewSettings view;
+                        System.Drawing.Size targetSize;
+                        int generation;
+                        bool convert;
                         lock (sync)
                         {
                             lastReadMilliseconds = readMilliseconds;
@@ -383,21 +499,44 @@ namespace WebcamWindows
                                 fpsSampleFrames = 0;
                                 fpsSampleStart = completedRead;
                             }
-                            if (stopRequested)
+                            lastFrameTimestamp = completedRead;
+                            view = previewSettings;
+                            targetSize = displaySize;
+                            generation = previewGeneration;
+                            convert = scheduledRate != view.PreviewFrameRate || completedRead >= nextConversion;
+                        }
+                        if (convert)
+                        {
+                            long conversionStart = Stopwatch.GetTimestamp();
+                            if (previewCapture != null)
+                                frame = previewCapture.ConvertFrame(view, targetSize, bitmapPool);
+                            if (frame != null)
                             {
-                                frame.Dispose();
-                            }
-                            else
-                            {
-                                if (latestFrame != null)
-                                    framesReplaced++;
-                                latestFrame?.Dispose();
-                                latestFrame = frame;
-                                lastFrameTimestamp = Stopwatch.GetTimestamp();
+                                long intervalTicks = Math.Max(1, (long)(Stopwatch.Frequency / view.PreviewFrameRate));
+                                nextConversion = scheduledRate != view.PreviewFrameRate
+                                    ? completedRead + intervalTicks
+                                    : nextConversion + ((completedRead - nextConversion) / intervalTicks + 1) * intervalTicks;
+                                scheduledRate = view.PreviewFrameRate;
+                                lock (sync)
+                                {
+                                    framesConverted++;
+                                    lastConversionMilliseconds = Stopwatch.GetElapsedTime(conversionStart).TotalMilliseconds;
+                                    if (stopRequested || generation != previewGeneration)
+                                        ReturnFrame(frame);
+                                    else
+                                    {
+                                        if (latestFrame != null) framesReplaced++;
+                                        ReturnFrame(latestFrame);
+                                        latestFrame = frame;
+                                        latestView = view;
+                                        latestFrameTimestamp = completedRead;
+                                    }
+                                }
                             }
                         }
+                        else ReturnFrame(frame);
 
-                        TimeSpan remaining = frameInterval - Stopwatch.GetElapsedTime(start);
+                        TimeSpan remaining = sourceInterval - Stopwatch.GetElapsedTime(start);
                         if (remaining > TimeSpan.Zero && cancellation.Token.WaitHandle.WaitOne(remaining))
                             break;
                     }
@@ -417,8 +556,9 @@ namespace WebcamWindows
             {
                 lock (sync)
                 {
-                    latestFrame?.Dispose();
+                    ReturnFrame(latestFrame);
                     latestFrame = null;
+                    bitmapPool.Dispose();
                     if (state != CameraSessionState.Failed)
                         state = CameraSessionState.Stopped;
                 }

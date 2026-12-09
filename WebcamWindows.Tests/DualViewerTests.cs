@@ -9,6 +9,47 @@ namespace WebcamWindows.Tests
     public class DualViewerTests
     {
         [Fact]
+        public void FocusSelectionMapsThroughLetterboxingAndExistingCrop()
+        {
+            Rectangle bounds = CameraViewSettings.ImageBounds(new Size(400, 800), new Size(800, 400));
+            Assert.Equal(new Rectangle(0, 300, 400, 200), bounds);
+            var view = new CameraViewSettings { X = 0.25, Y = 0.25, Width = 0.5, Height = 0.5 };
+            CameraViewSettings selected = view.Select(new Rectangle(100, 250, 200, 150), bounds);
+            Assert.Equal(new Rectangle(300, 100, 200, 100), selected.SourceRectangle(new Size(800, 400)));
+            Assert.Throws<ArgumentException>(() => view.Select(new Rectangle(0, 0, 40, 40), bounds));
+        }
+
+        [Fact]
+        public void PanningPreservesPixelDimensionsAndStaysInsideSource()
+        {
+            var source = new Size(640, 480);
+            var view = new CameraViewSettings { Width = 0.5, Height = 0.5 };
+            foreach (double offset in new[] { 0d, 0.2137, 0.4999, 0.5 })
+            {
+                Rectangle crop = (view with { X = offset, Y = offset }).SourceRectangle(source);
+                Assert.Equal(new Size(320, 240), crop.Size);
+                Assert.True(new Rectangle(Point.Empty, source).Contains(crop));
+            }
+        }
+
+        [Fact]
+        public void FocusZoomKeepsThePointerAnchoredAndClampsToSourcePixels()
+        {
+            var view = new CameraViewSettings();
+            CameraViewSettings zoomed = view.Zoom(0.5, 0.75, 0.25, new Size(1280, 720));
+            Assert.Equal(0.375, zoomed.X);
+            Assert.Equal(0.125, zoomed.Y);
+            Assert.Equal(0.5, zoomed.Width);
+            Assert.Equal(0.5, zoomed.Height);
+            CameraViewSettings minimum = zoomed.Zoom(0.0000001, 0.5, 0.5, new Size(1280, 720));
+            Rectangle pixels = minimum.SourceRectangle(new Size(1280, 720));
+            Assert.True(pixels.Width >= 1 && pixels.Height >= 1);
+            Assert.Equal(view, zoomed.Zoom(100, 0.5, 0.5, new Size(1280, 720)));
+            var tiny = new CameraViewSettings { Width = double.Epsilon, Height = double.Epsilon };
+            Assert.False(tiny.Zoom(2, 0.5, 0.5, new Size(1280, 720)).SourceRectangle(new Size(1280, 720)).IsEmpty);
+        }
+
+        [Fact]
         public void FailedResolutionChangeRecoversAndReportsBothFailures()
         {
             var changeError = new InvalidOperationException("change failed");

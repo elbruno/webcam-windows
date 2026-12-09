@@ -8,6 +8,35 @@ namespace WebcamWindows.Tests
     public class DualViewerSettingsTests
     {
         [Fact]
+        public void RestoresViewByDeviceIdentityWithoutChangingOtherCameras()
+        {
+            using var document = JsonDocument.Parse("""
+                {"CameraViews":{"sony":{"X":0.4,"Y":0.2,"Width":0.2,"Height":0.6,"PreviewFrameRate":15},
+                "surface":{"PreviewFrameRate":10}}}
+                """);
+            var views = CameraViewSettings.Read(document.RootElement);
+            Assert.Equal(15, views["SONY"].PreviewFrameRate);
+            Assert.Equal(0.2, views["sony"].Width);
+            Assert.True(views["surface"].IsFullFrame);
+            Assert.Equal(10, views["surface"].PreviewFrameRate);
+            using var legacy = JsonDocument.Parse("""{"CaptureFrameRate":60}""");
+            Assert.Empty(CameraViewSettings.Read(legacy.RootElement));
+        }
+
+        [Theory]
+        [InlineData("""{"CameraViews":[]}""")]
+        [InlineData("""{"CameraViews":{"camera":null}}""")]
+        [InlineData("""{"CameraViews":{"camera":{"Width":0}}}""")]
+        [InlineData("""{"CameraViews":{"camera":{"Height":-1}}}""")]
+        [InlineData("""{"CameraViews":{"camera":{"PreviewFrameRate":121}}}""")]
+        [InlineData("""{"CameraViews":{"camera":{"X":"wrong"}}}""")]
+        public void RejectsMalformedFocusSettingsInsteadOfSilentlyResetting(string json)
+        {
+            using var document = JsonDocument.Parse(json);
+            Assert.ThrowsAny<System.Exception>(() => CameraViewSettings.Read(document.RootElement));
+        }
+
+        [Fact]
         public void AcceptsSavedSettingsWithoutACameraName()
         {
             using JsonDocument document = JsonDocument.Parse("{\"LastWebcamName\":null}");

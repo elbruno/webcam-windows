@@ -12,6 +12,31 @@ Originally built to use the **Blackmagic ATEM Mini Pro** USB-C output (set to Mu
 
 The app is written in C# using Windows Forms, OpenCvSharp and DirectShow.
 
+## Focus areas and efficient previews (development build)
+
+- **Focus area > Select focus area...**: drag a rectangle around your subject. Selection is restricted to the camera image, not its letterbox bars. Press Escape to cancel.
+- Use the **mouse wheel over the image to zoom**, anchored at the pointer. **Drag a cropped image to pan**. Zoom stops at source-pixel limits; digital zoom does not add detail or change optical focus.
+- **Reset view** restores the whole image without changing the preview rate.
+- **Bot preset (15 FPS + select area)** changes that camera's preview to 15 FPS and starts manual selection. Cancelling selection leaves the previous crop and the newly selected 15 FPS rate.
+- **Fit window to view** explicitly fits the window to the focused image. Side-by-side and vertical layouts fit their combined image proportions; picture-in-picture uses the primary image. It respects monitor work-area limits and is unavailable while maximized or fullscreen.
+- Each camera remembers its focus area and preview FPS by device identity, including when moved between primary and secondary slots.
+- In picture-in-picture, use the **Move inset header or border** to move the inset and its bottom-right handle to resize it. Dragging its cropped image pans that camera instead.
+
+**Preview Frame Rate** is independent of **Camera Frame Rate**:
+
+- Preview choices (10, 15, 30, and 60 FPS) remain available even when the camera exposes only a fixed sensor/driver rate. Existing settings keep their previous effective preview rate until changed.
+- Changing preview FPS or focus does not reopen the device or negotiate another camera format.
+- The source rate is still a best-effort driver request. Preview rates are upper targets, limited by source cadence and machine load.
+- Native reads continue at the existing source pacing to avoid introducing stale driver queues. Only selected preview frames are converted to display bitmaps, so USB traffic and native decode costs may remain unchanged.
+
+The capture pipeline crops before bitmap conversion, reuses at most three display bitmaps per session, and only pre-downscales when the focused source is at least twice as large as the display in one constrained dimension. Smaller reductions are left to the renderer to avoid costly extra resize work. Buffers being painted are never overwritten by the capture worker.
+
+Hiding or minimizing releases both cameras and stops preview timers. Restoring resumes only cameras that were enabled, without persisting a temporary hide as a user disable. A driver blocked in a native call can still delay release; the device stays reserved until that call returns.
+
+Diagnostics distinguish source FPS, native-read cadence, preview target, conversion counts/timing, display-bitmap allocations, and app-side age of the last presented frame. A driver-reported FPS of zero is shown as unknown. App-side age does not measure sensor-to-screen latency.
+
+For a small subject, start with the Bot preset and keep enough source resolution to retain detail in the crop. Resource savings depend on the driver and window size; lower preview FPS does not guarantee lower camera bandwidth or proportionally lower CPU usage.
+
 ## New in 0.7: optimized .NET 11 build
 
 - Uses .NET 11 runtime async and non-composite ReadyToRun compilation.
@@ -28,7 +53,7 @@ ReadyToRun precompiles managed code but still uses the JIT. Native AOT is not su
 - Camera format validation, settings persistence, and cleanup of camera and UI resources have been hardened.
 - The Windows x64 download is a self-contained executable that can be copied without separate application DLLs.
 
-The viewer cannot interrupt a camera driver blocked inside a native operation. It keeps the device reserved and reports a prolonged stop rather than opening it concurrently. FPS diagnostics are estimates and do not guarantee sensor cadence or prevent driver/kernel failures.
+Camera startup can take several seconds, depending on the driver. The viewer cannot interrupt a camera driver blocked inside a native operation. It keeps the device reserved and reports a prolonged stop rather than opening it concurrently. FPS diagnostics are estimates and do not guarantee sensor cadence or prevent driver/kernel failures.
 
 ## Two cameras, one window
 
@@ -48,7 +73,7 @@ Keep your main camera large and your second angle in a movable, resizable inset,
 
 ![Main camera with a movable second-camera inset](assets/two-cameras-picture-in-picture.png)
 
-Both layouts were tested in version 0.5 with a Sony ZV-E10 and a USB Camera. Versions 0.6 and 0.7 have simulated test coverage but still need a physical-camera retest.
+Both layouts were tested in version 0.5 with a Sony ZV-E10 and a USB Camera. The development focus-preview capture pipeline has also been checked with a Sony ZV-E10 and Surface Camera Front, including simultaneous capture, cropped previews, and repeated crop/resize changes. This is not exhaustive driver or device qualification.
 
 ## Download and run
 
@@ -160,7 +185,9 @@ Build and run the automated tests on Windows with the .NET 11 SDK:
 dotnet test WebcamWindows.sln
 ```
 
-The camera session tests use simulated captures and do not access physical cameras.
+The camera session tests use simulated captures and synthetic OpenCV images, not physical cameras. They cover crop geometry and pixels, bounded bitmap ownership, preview pacing, settings compatibility, and camera lifecycle behavior.
+
+When checking performance on hardware, compare equivalent source formats, window sizes, and scenes after warm-up. Measure full-frame 30 FPS and focused 15/10 FPS previews, CPU, private memory, native reads, conversions, presented frames, and bitmap allocations. Verify that frame content stays current and that memory stays bounded through repeated crop, resize, and hide/restore cycles. Record the capture backend and distinguish application processing savings from driver/USB costs.
 
 The app opts in to .NET 11 runtime async. The publish profile also uses non-composite ReadyToRun compilation to precompile application code while retaining the tiered JIT. This is not Native AOT: Windows Forms does not support the trimming required by Native AOT. Neither option guarantees higher camera FPS; camera and driver performance must be measured on the target hardware.
 

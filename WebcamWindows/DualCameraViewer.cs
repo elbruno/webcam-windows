@@ -133,6 +133,8 @@ namespace WebcamWindows
         {
             DoubleBuffered = true;
             ResizeRedraw = true;
+            SetStyle(ControlStyles.Selectable, true);
+            TabStop = true;
         }
     }
 
@@ -156,6 +158,9 @@ namespace WebcamWindows
             public bool StopWaitWarningReported;
             public Panel View;
             public Label Status;
+            public CameraSession DisplayedOwner;
+            public Bitmap DisplayedBitmap;
+            public CameraViewSettings DisplayedView;
         }
 
         private List<CameraDevice> cameraDevices = new List<CameraDevice>();
@@ -230,6 +235,7 @@ namespace WebcamWindows
         {
             var view = new CameraViewPanel
             {
+                Name = slot == primarySlot ? "primaryCameraView" : "secondaryCameraView",
                 BackColor = videoPanel.BackColor,
                 BackgroundImageLayout = ImageLayout.Zoom,
                 Visible = false
@@ -251,8 +257,12 @@ namespace WebcamWindows
             status.MouseDown += (s, e) => ViewMouseDown(slot, status, e);
             view.MouseMove += (s, e) => ViewMouseMove(slot, view, e);
             status.MouseMove += (s, e) => ViewMouseMove(slot, status, e);
-            view.MouseUp += ViewMouseUp;
-            status.MouseUp += ViewMouseUp;
+            view.MouseUp += (s, e) => { FocusMouseUp(slot, view, e); ViewMouseUp(s, e); };
+            status.MouseUp += (s, e) => { FocusMouseUp(slot, status, e); ViewMouseUp(s, e); };
+            view.MouseWheel += (s, e) => RouteFocusWheel(view, e);
+            view.MouseCaptureChanged += (s, e) => FinishLostFocusCapture(view);
+            view.ContextMenuStrip = trayContextMenu;
+            status.ContextMenuStrip = trayContextMenu;
             view.MouseCaptureChanged += (s, e) => EndInsetDrag();
             status.MouseCaptureChanged += (s, e) => EndInsetDrag();
             view.DoubleClick += (s, e) => ViewDoubleClick(slot);
@@ -266,7 +276,10 @@ namespace WebcamWindows
                             Math.Max(0, ((Control)s).Height - 3));
                     e.Graphics.FillRectangle(Brushes.White, Math.Max(0, ((Control)s).Width - 12),
                         Math.Max(0, ((Control)s).Height - 12), 10, 10);
+                    e.Graphics.FillRectangle(Brushes.DimGray, 2, 2, Math.Max(0, ((Control)s).Width - 4), 22);
+                    e.Graphics.DrawString("Move inset", menuBaseFont, Brushes.White, 6, 4);
                 }
+                PaintFocus(slot, (Control)s, e);
             };
             view.Paint += paintHandle;
             status.Paint += paintHandle;
@@ -274,6 +287,7 @@ namespace WebcamWindows
 
         private void ViewDoubleClick(CameraSlot slot)
         {
+            if (selectingFocus || draggingFocus || !ViewSettings(slot).IsFullFrame) return;
             if (slot == secondarySlot && layoutMode == CameraLayoutMode.PictureInPicture)
                 return;
             VideoPanel_DoubleClick(this, EventArgs.Empty);
@@ -281,17 +295,21 @@ namespace WebcamWindows
 
         private void ViewMouseDown(CameraSlot slot, Control source, MouseEventArgs e)
         {
+            if (e.Button == MouseButtons.Left) slot.View.Focus();
             if (e.Button == MouseButtons.Right)
             {
-                trayContextMenu.Show(source, e.Location);
                 return;
             }
+            if (FocusMouseDown(slot, source, e)) return;
             if (e.Button != MouseButtons.Left || slot != secondarySlot ||
                 layoutMode != CameraLayoutMode.PictureInPicture)
                 return;
 
             Point location = slot.View.PointToClient(source.PointToScreen(e.Location));
             resizingInset = location.X >= slot.View.Width - 18 && location.Y >= slot.View.Height - 18;
+            if (!resizingInset && location.X >= 6 && location.X < slot.View.Width - 6 &&
+                location.Y >= 24 && location.Y < slot.View.Height - 6)
+                return;
             movingInset = !resizingInset;
             insetMouseStart = videoPanel.PointToClient(source.PointToScreen(e.Location));
             insetStartBounds = slot.View.Bounds;
@@ -300,6 +318,8 @@ namespace WebcamWindows
 
         private void ViewMouseMove(CameraSlot slot, Control source, MouseEventArgs e)
         {
+            FocusMouseMove(slot, source, e);
+            if (draggingFocus) return;
             if (slot != secondarySlot || (!movingInset && !resizingInset))
                 return;
             Point point = videoPanel.PointToClient(source.PointToScreen(e.Location));
@@ -348,8 +368,7 @@ namespace WebcamWindows
 
         private double SecondaryAspectRatio()
         {
-            Size size = secondarySlot.Session?.Resolution ?? secondarySlot.PreferredResolution;
-            return size.Width > 0 && size.Height > 0 ? (double)size.Width / size.Height : 4.0 / 3.0;
+            return FocusAspect(secondarySlot);
         }
 
         private void ArrangeDualViews()
@@ -360,19 +379,26 @@ namespace WebcamWindows
             primarySlot.View.Visible = dual;
             secondarySlot.View.Visible = dual;
             if (!dual)
+            {
+                UpdatePreviewLayout();
                 return;
+            }
 
             int width = videoPanel.ClientSize.Width;
             int height = videoPanel.ClientSize.Height;
             if (layoutMode == CameraLayoutMode.SideBySide)
             {
-                primarySlot.View.Bounds = new Rectangle(0, 0, width / 2, height);
-                secondarySlot.View.Bounds = new Rectangle(width / 2, 0, width - width / 2, height);
+                int firstWidth = (int)Math.Round(width * FocusAspect(primarySlot) /
+                    (FocusAspect(primarySlot) + FocusAspect(secondarySlot)));
+                primarySlot.View.Bounds = new Rectangle(0, 0, firstWidth, height);
+                secondarySlot.View.Bounds = new Rectangle(firstWidth, 0, width - firstWidth, height);
             }
             else if (layoutMode == CameraLayoutMode.Vertical)
             {
-                primarySlot.View.Bounds = new Rectangle(0, 0, width, height / 2);
-                secondarySlot.View.Bounds = new Rectangle(0, height / 2, width, height - height / 2);
+                int firstHeight = (int)Math.Round(height * FocusAspect(secondarySlot) /
+                    (FocusAspect(primarySlot) + FocusAspect(secondarySlot)));
+                primarySlot.View.Bounds = new Rectangle(0, 0, width, firstHeight);
+                secondarySlot.View.Bounds = new Rectangle(0, firstHeight, width, height - firstHeight);
             }
             else
             {
@@ -382,6 +408,7 @@ namespace WebcamWindows
                 secondarySlot.View.BringToFront();
             }
             secondarySlot.View.Invalidate();
+            UpdatePreviewLayout();
         }
 
         private void SetDualBackgroundColor(Color color)
@@ -404,6 +431,7 @@ namespace WebcamWindows
             mode.DropDownItems.Add(dual);
             trayContextMenu.Items.Add(mode);
             AddFrameRateMenu();
+            AddFocusMenus();
 
             if (layoutMode != CameraLayoutMode.Single)
             {
@@ -454,12 +482,15 @@ namespace WebcamWindows
                 return;
 
             CameraSession.NormalizeFrameRate(frameRate);
+            foreach (CameraSlot slot in new[] { primarySlot, secondarySlot })
+                if (slot.DeviceId != null && !cameraViews.ContainsKey(slot.DeviceId))
+                    cameraViews[slot.DeviceId] = ViewSettings(slot);
             captureFrameRate = frameRate;
-            frameTimer.Interval = Math.Max(1, (int)Math.Round(1000d / captureFrameRate));
+            UpdatePreviewTimer();
             SaveSettings();
             UpdateTrayMenu();
 
-            if (!isWebcamEnabled)
+            if (!isWebcamEnabled || visibilitySuspended)
                 return;
             if (layoutMode == CameraLayoutMode.Single)
                 await RestartSlotAsync(primarySlot);
@@ -544,6 +575,7 @@ namespace WebcamWindows
             if (isDisposing || value == layoutMode)
                 return;
             int generation = ++layoutGeneration;
+            CancelFocusGesture();
             InitializeDualViewer();
             bool wasSingle = layoutMode == CameraLayoutMode.Single;
             if (wasSingle)
@@ -605,7 +637,7 @@ namespace WebcamWindows
                 }
                 else
                 {
-                    if (isWebcamEnabled)
+                    if (isWebcamEnabled && !visibilitySuspended)
                         ShowStatusScreen("SELECTED CAMERA NOT FOUND", Color.DarkGray);
                     else
                         ShowDisabledScreen();
@@ -627,7 +659,7 @@ namespace WebcamWindows
                 primarySlot.PreferredResolution = new Size(savedWidth, savedHeight);
             }
             ArrangeDualViews();
-            if (isWebcamEnabled)
+            if (isWebcamEnabled && !visibilitySuspended)
             {
                 frameTimer.Start();
                 await Task.WhenAll(RestartSlotAsync(primarySlot), RestartSlotAsync(secondarySlot));
@@ -648,12 +680,12 @@ namespace WebcamWindows
             slot.Resolutions.Clear();
             ShowSlotStatus(slot, !isWebcamEnabled ? "Camera disabled" :
                 slot.Stopping.IsCompleted ? "Starting camera..." : "Waiting for the previous camera to release...");
-            if (!isWebcamEnabled || (layoutMode == CameraLayoutMode.Single && slot != primarySlot) || isDisposing)
+            if (!isWebcamEnabled || visibilitySuspended || (layoutMode == CameraLayoutMode.Single && slot != primarySlot) || isDisposing)
                 return;
             try
             {
                 await slot.Stopping;
-                if (isDisposing || (layoutMode == CameraLayoutMode.Single && slot != primarySlot) || !isWebcamEnabled ||
+                if (isDisposing || visibilitySuspended || (layoutMode == CameraLayoutMode.Single && slot != primarySlot) || !isWebcamEnabled ||
                     generation != slot.Generation)
                     return;
                 ShowSlotStatus(slot, "Starting camera...");
@@ -686,7 +718,7 @@ namespace WebcamWindows
                 bool leaseTransferred = false;
                 try
                 {
-                    if (isDisposing || (layoutMode == CameraLayoutMode.Single && slot != primarySlot) ||
+                    if (isDisposing || visibilitySuspended || (layoutMode == CameraLayoutMode.Single && slot != primarySlot) ||
                         !isWebcamEnabled || generation != slot.Generation)
                         return;
 
@@ -712,7 +744,7 @@ namespace WebcamWindows
                 }
                 else
                     formats = formats.ToList();
-                if (isDisposing || (layoutMode == CameraLayoutMode.Single && slot != primarySlot) || !isWebcamEnabled ||
+                if (isDisposing || visibilitySuspended || (layoutMode == CameraLayoutMode.Single && slot != primarySlot) || !isWebcamEnabled ||
                     generation != slot.Generation)
                     return;
                 int currentIndex = FindDeviceIndex(device.Id, null);
@@ -744,6 +776,8 @@ namespace WebcamWindows
                 if (requested.HasValue)
                     slot.PreferredResolution = requested.Value;
                 slot.Session = cameraSessionFactory(device, requested, slot.Resolutions.Count == 0);
+                UpdatePreview(slot);
+                UpdatePreviewTimer();
                 slot.LastState = null;
                 slot.FrameRateWarningReported = false;
                 slot.StopWaitStarted = 0;
@@ -794,6 +828,9 @@ namespace WebcamWindows
 
         private void StopSlot(CameraSlot slot)
         {
+            if (focusSlot == slot) CancelFocusGesture();
+            if (slot == primarySlot && layoutMode == CameraLayoutMode.Single)
+                ClearVideoPanel();
             slot.Generation++;
             slot.StartCancellation.Cancel();
             slot.StartCancellation.Dispose();
@@ -826,7 +863,7 @@ namespace WebcamWindows
 
         private void RenderDualViewer()
         {
-            if (isDisposing || !isWebcamEnabled)
+            if (isDisposing || !isWebcamEnabled || visibilitySuspended)
                 return;
             RenderSlot(primarySlot);
             RenderSlot(secondarySlot);
@@ -911,12 +948,12 @@ namespace WebcamWindows
                 !slot.IsStalled)
             {
                 slot.IsStalled = true;
-                ShowSlotStatus(slot, "Camera is taking too long to start.\nRefresh or select a camera to retry.");
+                ShowSlotStatus(slot, "Camera is taking too long to start.\nWait for the camera, or restart the app if it remains blocked.");
                 RecordCameraOperation($"{slot.DeviceName ?? "Camera"}: startup exceeded 5 seconds");
             }
             if (state != CameraSessionState.Running)
                 return;
-            Bitmap frame = session.TakeLatestFrame();
+            Bitmap frame = session.TakeLatestFrame(out CameraViewSettings renderedView);
             if (frame == null)
             {
                 if (session.TimeSinceLastFrame > TimeSpan.FromSeconds(5) && !slot.IsStalled)
@@ -933,13 +970,19 @@ namespace WebcamWindows
                 Image oldImage = videoPanel.BackgroundImage;
                 videoPanel.BackgroundImage = frame;
                 videoPanel.BackgroundImageLayout = ImageLayout.Zoom;
-                oldImage?.Dispose();
+                ReleaseDisplayedFrame(slot, oldImage);
+                slot.DisplayedOwner = session;
+                slot.DisplayedBitmap = frame;
+                slot.DisplayedView = renderedView;
                 session.MarkFramePresented();
                 return;
             }
             Image old = slot.View.BackgroundImage;
             slot.View.BackgroundImage = frame;
-            old?.Dispose();
+            ReleaseDisplayedFrame(slot, old);
+            slot.DisplayedOwner = session;
+            slot.DisplayedBitmap = frame;
+            slot.DisplayedView = renderedView;
             session.MarkFramePresented();
             slot.Status.Visible = false;
         }
@@ -984,7 +1027,7 @@ namespace WebcamWindows
                 return;
             Image old = slot.View.BackgroundImage;
             slot.View.BackgroundImage = null;
-            old?.Dispose();
+            if (old != null) ReleaseDisplayedFrame(slot, old);
         }
 
         private void EnableDualViewer()
@@ -996,18 +1039,6 @@ namespace WebcamWindows
             UpdateTrayMenu();
             SaveSettings();
             _ = StartDualViewerAsync();
-        }
-
-        private bool EnableSingleWhileCameraStops()
-        {
-            if (isWebcamEnabled || primarySlot.Stopping.IsCompleted)
-                return false;
-            isWebcamEnabled = true;
-            UpdateWindowTitle(currentWebcamName);
-            ShowStatusScreen("WAITING FOR CAMERA TO RELEASE...", Color.Navy);
-            UpdateTrayMenu();
-            SaveSettings();
-            return true;
         }
 
         private void DisableDualViewer()
@@ -1067,8 +1098,9 @@ namespace WebcamWindows
                     $"  State: {state}\r\n  Resolution: {resolution.Width}x{resolution.Height}\r\n" +
                     (slot.Session == null ? "" :
                         $"  Requested backend: {slot.Session.BackendName}\r\n" +
-                        $"  FPS target/set/reported/measured: {captureFrameRate:F0}/{slot.Session.FrameRateRequestAccepted}/" +
-                        $"{slot.Session.FramesPerSecond:F1}/{slot.Session.MeasuredFramesPerSecond:F1}\r\n" +
+                        $"  Source FPS requested/accepted/reported/read: {captureFrameRate:F0}/{slot.Session.FrameRateRequestAccepted}/" +
+                        $"{(slot.Session.FramesPerSecond > 0 ? slot.Session.FramesPerSecond.ToString("F1") : "unknown")}/{slot.Session.MeasuredFramesPerSecond:F1}\r\n" +
+                        DescribePreviewDiagnostics(slot) +
                         $"  Frames captured/taken/presented/replaced: {slot.Session.FramesCaptured}/{slot.Session.FramesTaken}/{slot.Session.FramesPresented}/{slot.Session.FramesReplaced}\r\n" +
                         $"  Last capture+conversion: {slot.Session.LastReadMilliseconds:F1} ms\r\n" +
                         $"  Last frame age: {slot.Session.TimeSinceLastFrame.TotalMilliseconds:F0} ms\r\n") +
