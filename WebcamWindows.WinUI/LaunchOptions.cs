@@ -11,7 +11,7 @@ internal sealed record LaunchOptions
         "                               [--pipeline rgb32|gpu] [--hold SECONDS] [--lifecycle] [--modes] [--recovery]\r\n" +
         "       WebcamWindows.WinUI.exe --smoke-test RESULT_FILE --phantom-cameras [--layout single|side|top|pip]\r\n" +
         "       WebcamWindows.WinUI.exe --benchmark RESULT_FILE [VIDEO [VIDEO2]] [--layout ...] [--pipeline rgb32|gpu]\r\n" +
-        "                               [--seconds N] [--picture BITMAP_FILE]";
+        "                               [--seconds N] [--picture BITMAP_FILE] [--soak]";
 
     public string? ResultFile { get; init; }
     public IReadOnlyList<string> Videos { get; init; } = [];
@@ -26,6 +26,7 @@ internal sealed record LaunchOptions
     public bool Modes { get; init; }
     public bool Recovery { get; init; }
     public bool PhantomCameras { get; init; }
+    public bool Soak { get; init; }
     public string? PicturePath { get; init; }
     public bool IsAutomated => IsSmoke || IsBenchmark;
 
@@ -35,7 +36,7 @@ internal sealed record LaunchOptions
         string? result = null, settings = null, picture = null;
         CameraLayoutMode? layout = null;
         var output = FrameOutput.Rgb32;
-        bool smoke = false, benchmark = false, lifecycle = false, modes = false, recovery = false, phantom = false;
+        bool smoke = false, benchmark = false, lifecycle = false, modes = false, recovery = false, phantom = false, soak = false;
         int seconds = 10, hold = 0;
 
         for (int i = 1; i < args.Length; i++)
@@ -89,6 +90,9 @@ internal sealed record LaunchOptions
                 case "--phantom-cameras":
                     phantom = true;
                     break;
+                case "--soak":
+                    soak = true;
+                    break;
                 case "--seconds":
                     if (!Take(args, ref i, out string? count) || !int.TryParse(count, out seconds) || seconds is < 1 or > 600)
                         return null;
@@ -107,7 +111,7 @@ internal sealed record LaunchOptions
         }
 
         // A benchmark without videos measures the real cameras. Phantom cameras stand in for videos in a smoke test.
-        if (smoke && videos.Count == 0 && !phantom || (lifecycle || modes || recovery) && !smoke || phantom && (!smoke || videos.Count > 0))
+        if (smoke && videos.Count == 0 && !phantom || (lifecycle || modes || recovery) && !smoke || phantom && (!smoke || videos.Count > 0) || soak && !benchmark)
             return null;
         return new LaunchOptions
         {
@@ -125,6 +129,7 @@ internal sealed record LaunchOptions
             Modes = modes,
             Recovery = recovery,
             PhantomCameras = phantom,
+            Soak = soak,
             PicturePath = picture
         };
     }

@@ -160,7 +160,13 @@ public sealed partial class MainWindow
         long[] captured = slots.Select(slot => slot.Session?.FramesCaptured ?? 0).ToArray();
         long presentStart = compositor.PresentRate.Total;
         long[] shownStart = slots.Select(slot => slot.Mailbox.DisplayRate.Total).ToArray();
-        await Task.Delay(TimeSpan.FromSeconds(options.Seconds));
+        long allocatedStart = GC.GetTotalAllocatedBytes(false);
+        int[] collectionsStart = [GC.CollectionCount(0), GC.CollectionCount(1), GC.CollectionCount(2)];
+        List<MemorySample>? soakSamples = null;
+        if (options.Soak)
+            soakSamples = await RunSoakAsync(TimeSpan.FromSeconds(options.Seconds));
+        else
+            await Task.Delay(TimeSpan.FromSeconds(options.Seconds));
 
         process.Refresh();
         double seconds = (double)(Clock.Ticks - ticksStart) / Stopwatch.Frequency;
@@ -172,7 +178,8 @@ public sealed partial class MainWindow
         report.AppendLine($"Renderer: {compositor.Description}");
         if (options.Videos.Count == 0)
             report.AppendLine($"Cameras: {devices.Count} ({string.Join(", ", devices.Select(device => device.Name))})");
-        for (int i = 0; i < ExpectedTiles; i++)
+        // Layout changes reopen the sources, so per-source counters only mean something without a soak.
+        for (int i = 0; i < ExpectedTiles && !options.Soak; i++)
         {
             CameraSession? session = slots[i].Session;
             long frames = (session?.FramesCaptured ?? 0) - captured[i];
@@ -191,6 +198,10 @@ public sealed partial class MainWindow
         report.AppendLine($"Present: {(compositor.PresentRate.Total - presentStart) / seconds:0.0} fps");
         report.AppendLine($"CPU: {cpu:0.0} % of one core");
         report.AppendLine($"Working set: {process.WorkingSet64 / (1024.0 * 1024.0):0.0} MB");
+        report.AppendLine($"Managed allocations: {(GC.GetTotalAllocatedBytes(false) - allocatedStart) / seconds / 1024.0:0} KB/s, " +
+            $"collections gen0 {GC.CollectionCount(0) - collectionsStart[0]}, gen1 {GC.CollectionCount(1) - collectionsStart[1]}, gen2 {GC.CollectionCount(2) - collectionsStart[2]}");
+        if (soakSamples is not null)
+            AppendSoakReport(report, soakSamples);
         if (options.PicturePath is { } picturePath)
             WriteBitmap(picturePath, await compositor.CaptureAsync());
         FinishAutomation(true, report.ToString());
