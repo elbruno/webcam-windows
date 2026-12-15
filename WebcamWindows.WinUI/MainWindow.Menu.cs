@@ -32,11 +32,16 @@ public sealed partial class MainWindow
             return;
         DismissHint();
         Point position = e.TryGetPosition(Root, out Point at) ? at : new Point(Root.ActualWidth / 2, Root.ActualHeight / 2);
+        CreateMenu().ShowAt(Root, new FlyoutShowOptions { Position = position });
+        e.Handled = true;
+    }
+
+    private MenuFlyout CreateMenu()
+    {
         var flyout = new MenuFlyout();
         FillFlyout(flyout.Items, BuildMenu());
         flyout.Closed += (_, _) => Root.Focus(FocusState.Programmatic);
-        flyout.ShowAt(Root, new FlyoutShowOptions { Position = position });
-        e.Handled = true;
+        return flyout;
     }
 
     private void FillFlyout(IList<MenuFlyoutItemBase> items, IEnumerable<MenuNode> nodes)

@@ -89,6 +89,6 @@ public sealed partial class MainWindow
 
         SaveNow();
         report.AppendLine($"Modes saved client: {AppWindow.ClientSize.Width}x{AppWindow.ClientSize.Height}");
-        return ok;
+        return await RunUiChecksAsync(report) && ok;
     }
 }

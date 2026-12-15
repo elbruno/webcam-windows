@@ -185,7 +185,8 @@ try {
         param($tiles, $w, $h, $report)
         Assert-That (!$report.Contains('FAILED')) 'A window mode check failed.' $report
         foreach ($name in 'start', 'borderless', 'always on top', 'full screen', 'leave full screen', 'restore frame',
-            'fit to picture', 'remember size', 'borderless round trip') {
+            'fit to picture', 'remember size', 'borderless round trip', 'menu', 'dialog shortcuts', 'dialog diagnostics',
+            'dialog background', 'clipboard package') {
             Assert-That ($report.Contains("Modes ${name}: ok")) "Window mode check missing: $name" $report
         }
         Assert-That ($report -match 'Modes saved client: \d+x\d+') 'The saved window size was not reported.' $report

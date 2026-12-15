@@ -305,7 +305,7 @@ public sealed partial class MainWindow : Window
             return null;
         return new SlotSpec(device, video, index == 0 ? settings.PrimaryResolution : settings.SecondaryResolution,
             settings.CaptureFrameRate, settings.ViewFor(KeyFor(index)).PreviewFrameRate, options.Output,
-            options.IsBenchmark || options.Lifecycle);
+            options.IsBenchmark || options.Lifecycle || options.HoldSeconds > 0);
     }
 
     // Makes the two camera slots match the settings, the camera list and the window state.

@@ -72,6 +72,7 @@ public sealed partial class MainWindow
         report.AppendLine($"Presented frames: {compositor.PresentRate.Total}");
         report.AppendLine($"Window: {image.Width} x {image.Height} px (scale {Surface.CompositionScaleX:0.##})");
         report.AppendLine($"Layout: {effectiveLayout}");
+        report.AppendLine($"Inset: x {settings.InsetX:0.###}, y {settings.InsetY:0.###}, width {settings.InsetWidth:0.###}");
         report.AppendLine($"Renderer: {compositor.Description}");
         AppendTileLines(report, image, "Tile");
         bool success = true;
@@ -95,7 +96,7 @@ public sealed partial class MainWindow
             int centerX = left + width / 2;
             string upper = Sample(image, centerX, top + height / 4);
             string lower = Sample(image, centerX, top + height * 3 / 4);
-            report.AppendLine($"{label} {(char)('A' + i)}: image {left},{top},{width}x{height} px; format {FormatName(slots[i].Session?.Output)}; top BGR={upper}; bottom BGR={lower}");
+            report.AppendLine($"{label} {(char)('A' + i)}: image {left},{top},{width}x{height} px; format {FormatName(slots[i].Output)}; top BGR={upper}; bottom BGR={lower}");
         }
     }
 
@@ -139,7 +140,7 @@ public sealed partial class MainWindow
             CameraSession? session = slots[i].Session;
             long frames = (session?.FramesCaptured ?? 0) - captured[i];
             long shown = slots[i].Mailbox.DisplayRate.Total - shownStart[i];
-            report.AppendLine($"Tile {(char)('A' + i)}: {tiles[i].Picture.Width}x{tiles[i].Picture.Height} {FormatName(session?.Output)} " +
+            report.AppendLine($"Tile {(char)('A' + i)}: {tiles[i].Picture.Width}x{tiles[i].Picture.Height} {FormatName(slots[i].Output)} " +
                 $"capture {frames / seconds:0.0} fps, shown {shown / seconds:0.0} fps");
             if (options.Videos.Count == 0 && session is not null)
             {
@@ -209,7 +210,40 @@ public sealed partial class MainWindow
         }
         Environment.ExitCode = success ? 0 : 1;
         if (options.HoldSeconds > 0)
+        {
             await Task.Delay(TimeSpan.FromSeconds(options.HoldSeconds));
+            await WriteFinalStateAsync(options.ResultFile);
+        }
         RequestExit();
+    }
+
+    // What an input-driven test did to the window: after the hold, the state the viewer ended up in.
+    private async Task WriteFinalStateAsync(string? resultFile)
+    {
+        if (resultFile is null)
+            return;
+        try
+        {
+            RefreshScene();
+            await Task.Delay(300);
+            CapturedImage image = await compositor.CaptureAsync();
+            var state = new StringBuilder();
+            state.AppendLine($"Window: {image.Width} x {image.Height} px (scale {Surface.CompositionScaleX:0.##})");
+            state.AppendLine($"Layout: {effectiveLayout} (setting {settings.Layout}, last dual {settings.LastDualLayout})");
+            state.AppendLine($"Modes: full screen {settings.IsFullScreen}, borderless {settings.IsBorderless}, top most {settings.TopMost}, show FPS {settings.ShowFps}");
+            state.AppendLine($"Inset: x {settings.InsetX:0.###}, y {settings.InsetY:0.###}, width {settings.InsetWidth:0.###}");
+            for (int i = 0; i < ExpectedTiles; i++)
+            {
+                CameraViewSettings view = tiles[i].View;
+                state.AppendLine($"View {(char)('A' + i)}: x {view.X:0.###}, y {view.Y:0.###}, width {view.Width:0.###}, height {view.Height:0.###}, " +
+                    $"preview {view.PreviewFrameRate:0.#} fps; bounds {tiles[i].Bounds.X},{tiles[i].Bounds.Y},{tiles[i].Bounds.Width}x{tiles[i].Bounds.Height}");
+            }
+            AppendTileLines(state, image, "Tile");
+            File.WriteAllText(resultFile + ".final", state.ToString());
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            Trace.TraceError($"Could not write the final state: {ex}");
+        }
     }
 }

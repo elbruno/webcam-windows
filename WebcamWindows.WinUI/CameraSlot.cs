@@ -37,10 +37,14 @@ internal sealed class CameraSlot(string label, DeviceLeaseManager leases, Dispat
     private bool waitingForLease;
     private int changedQueued;
     private bool disposed;
+    private PixelFormat? keptOutput;
 
     public string Label { get; } = label;
     public FrameMailbox Mailbox { get; } = new();
     public CameraSession? Session { get; private set; }
+
+    // The pixel format of the picture the slot is showing. It outlives a finished test video, like the picture does.
+    public PixelFormat? Output => Session?.Output ?? keptOutput;
     public string? FailureText { get; private set; }
     public bool IsBusy => pumping;
     public SlotSpec? Desired => desired;
@@ -143,6 +147,7 @@ internal sealed class CameraSlot(string label, DeviceLeaseManager leases, Dispat
                         spec.CameraFrameRate, desired.PreviewFrameRate, spec.Output, spec.Loop);
                     session.Changed += OnSessionChanged;
                     Session = session;
+                    keptOutput = null;
                     session.Start();
                     RaiseChanged();
                     await session.Completion;
@@ -181,6 +186,7 @@ internal sealed class CameraSlot(string label, DeviceLeaseManager leases, Dispat
                 }
                 if (!keepPicture)
                     Mailbox.Clear();
+                keptOutput = keepPicture ? session?.Output : null;
                 Session = null;
                 RaiseChanged();
             }

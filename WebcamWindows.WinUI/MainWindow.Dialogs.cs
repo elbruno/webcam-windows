@@ -39,6 +39,7 @@ public sealed partial class MainWindow
         """;
 
     private bool dialogOpen;
+    private ContentDialog? activeDialog;
 
     private async Task ShowDialogAsync(ContentDialog dialog)
     {
@@ -48,10 +49,12 @@ public sealed partial class MainWindow
         try
         {
             dialog.XamlRoot = Root.XamlRoot;
+            activeDialog = dialog;
             await dialog.ShowAsync();
         }
         finally
         {
+            activeDialog = null;
             dialogOpen = false;
             Root.Focus(FocusState.Programmatic);
         }
@@ -82,20 +85,22 @@ public sealed partial class MainWindow
             PrimaryButtonText = "Copy",
             CloseButtonText = "Close"
         };
-        dialog.PrimaryButtonClick += (_, _) =>
-        {
-            try
-            {
-                var package = new DataPackage();
-                package.SetText(report);
-                Clipboard.SetContent(package);
-            }
-            catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.COMException)
-            {
-                Notify($"Could not copy: {ex.Message}");
-            }
-        };
+        dialog.PrimaryButtonClick += (_, _) => CopyToClipboard(report);
         await ShowDialogAsync(dialog);
+    }
+
+    private void CopyToClipboard(string text)
+    {
+        try
+        {
+            var package = new DataPackage();
+            package.SetText(text);
+            Clipboard.SetContent(package);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.COMException)
+        {
+            Notify($"Could not copy: {ex.Message}");
+        }
     }
 
     private string BuildDiagnostics()
