@@ -26,6 +26,8 @@ The 30 FPS default is preserved; 15/30/60 FPS choices are available and are chec
 
 Version 0.7 moves to .NET 11 with runtime async and non-composite ReadyToRun. It is not Native AOT because Windows Forms does not support the required trimming. Release verification passed 49 automated tests, both for the regular build and with the managed and native dependencies extracted from the published executable. The bundle contains the .NET and Windows Desktop runtimes; its OpenCV 4.13.0 and FFmpeg native libraries were loaded without opening a camera. Physical-camera performance and driver safety remain unverified.
 
+A separate WinUI 3 Native AOT preview now exists alongside the WinForms release. It does not change the findings below, which describe the WinForms application. Its measurements and open hardware items are in the [WinUI preview qualification report](../winui-preview-qualification.md).
+
 ## Scope and original audit verification
 
 Reviewed all application logic in [CameraSession.cs](../../WebcamWindows/CameraSession.cs), [DualCameraViewer.cs](../../WebcamWindows/DualCameraViewer.cs), [Form1.cs](../../WebcamWindows/Form1.cs), [Program.cs](../../WebcamWindows/Program.cs), and [Form1.Designer.cs](../../WebcamWindows/Form1.Designer.cs), plus assembly metadata, project configuration, legacy configuration, publish profile, README, and all three test files. Generated resource/settings plumbing is not a frame-processing implementation.
