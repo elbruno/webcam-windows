@@ -74,7 +74,11 @@ public sealed partial class MainWindow
         report.AppendLine($"Layout: {effectiveLayout}");
         report.AppendLine($"Renderer: {compositor.Description}");
         AppendTileLines(report, image, "Tile");
-        bool success = !options.Lifecycle || await RunLifecycleAsync(report);
+        bool success = true;
+        if (options.Lifecycle)
+            success = await RunLifecycleAsync(report);
+        if (options.Modes)
+            success = await RunModesAsync(report) && success;
         FinishAutomation(success, report.ToString());
     }
 

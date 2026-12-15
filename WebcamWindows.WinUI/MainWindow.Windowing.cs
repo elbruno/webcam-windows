@@ -30,12 +30,16 @@ public sealed partial class MainWindow
     private OverlappedPresenterState? PresenterState =>
         AppWindow.Presenter.Kind == AppWindowPresenterKind.Overlapped ? overlapped.State : null;
 
+    private bool TitleBarHidden =>
+        AppWindow.TitleBar is { ExtendsContentIntoTitleBar: true, PreferredHeightOption: TitleBarHeightOption.Collapsed };
+
     private void InitializeWindowing()
     {
         string icon = Path.Combine(AppContext.BaseDirectory, IconFileName);
         if (File.Exists(icon))
             AppWindow.SetIcon(icon);
         AppWindow.SetPresenter(overlapped);
+        ApplyTitleBar();
         AppWindow.Closing += OnAppWindowClosing;
         AppWindow.Changed += OnAppWindowChanged;
         UpdateTitle();
@@ -56,7 +60,18 @@ public sealed partial class MainWindow
     private void ResizeClient(int width, int height)
     {
         double scale = DpiScale;
-        AppWindow.ResizeClient(new SizeInt32((int)Math.Round(width * scale), (int)Math.Round(height * scale)));
+        SetClientArea(new SizeInt32((int)Math.Round(width * scale), (int)Math.Round(height * scale)));
+    }
+
+    // AppWindow.ResizeClient assumes the standard title bar, so it is a few dozen pixels off once the title bar
+    // is collapsed. This one uses the frame the window has right now.
+    private void SetClientArea(SizeInt32 client)
+    {
+        SizeInt32 currentClient = AppWindow.ClientSize;
+        SizeInt32 outer = AppWindow.Size;
+        AppWindow.Resize(new SizeInt32(
+            client.Width + outer.Width - currentClient.Width,
+            client.Height + outer.Height - currentClient.Height));
     }
 
     private bool TryRestoreBounds()
@@ -128,15 +143,31 @@ public sealed partial class MainWindow
 
             if (AppWindow.Presenter.Kind != AppWindowPresenterKind.Overlapped)
                 AppWindow.SetPresenter(overlapped);
-            // The border stays so a borderless window can still be resized from its edges.
-            overlapped.SetBorderAndTitleBar(true, !settings.IsBorderless);
             overlapped.IsAlwaysOnTop = settings.TopMost;
+            ApplyTitleBar();
         }
         finally
         {
             applyingMode = false;
         }
         UpdateTitle();
+    }
+
+    // A collapsed title bar keeps the resize border. Switching the presenter frame on and off instead leaves
+    // stale frame metrics behind.
+    private void ApplyTitleBar()
+    {
+        AppWindowTitleBar titleBar = AppWindow.TitleBar;
+        if (settings.IsBorderless)
+        {
+            titleBar.ExtendsContentIntoTitleBar = true;
+            titleBar.PreferredHeightOption = TitleBarHeightOption.Collapsed;
+        }
+        else if (titleBar.ExtendsContentIntoTitleBar)
+        {
+            titleBar.PreferredHeightOption = TitleBarHeightOption.Standard;
+            titleBar.ExtendsContentIntoTitleBar = false;
+        }
     }
 
     private void ToggleFullScreen()
@@ -155,7 +186,7 @@ public sealed partial class MainWindow
         ApplyWindowMode();
         // Removing or restoring the title bar should not change how big the picture is.
         if (client.Width > 0 && client.Height > 0 && PresenterState == OverlappedPresenterState.Restored)
-            AppWindow.ResizeClient(client);
+            SetClientArea(client);
         QueueSave();
     }
 
@@ -196,7 +227,7 @@ public sealed partial class MainWindow
             height = maxHeight;
             width = Math.Max(1, (int)Math.Round(height * aspect));
         }
-        AppWindow.ResizeClient(new SizeInt32(width, height));
+        SetClientArea(new SizeInt32(width, height));
     }
 
     private void UpdateTitle()

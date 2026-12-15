@@ -180,8 +180,25 @@ try {
             'The picture after restoring from the tray is wrong.' $report
     } $dir | Out-Null
 
+    $modesSettings = Join-Path $dir 'window modes settings.json'
+    $modes = Test-Scenario 'window modes' $exe @($wide, '--settings', $modesSettings, '--modes') {
+        param($tiles, $w, $h, $report)
+        Assert-That (!$report.Contains('FAILED')) 'A window mode check failed.' $report
+        foreach ($name in 'start', 'borderless', 'always on top', 'full screen', 'leave full screen', 'restore frame',
+            'fit to picture', 'remember size', 'borderless round trip') {
+            Assert-That ($report.Contains("Modes ${name}: ok")) "Window mode check missing: $name" $report
+        }
+        Assert-That ($report -match 'Modes saved client: \d+x\d+') 'The saved window size was not reported.' $report
+    } $dir
+    $saved = [regex]::Match($modes, 'Modes saved client: (\d+)x(\d+)')
+    Test-Scenario 'window size is remembered' $exe @($wide, '--settings', $modesSettings) {
+        param($tiles, $w, $h, $report)
+        Assert-That ($w -eq [int]$saved.Groups[1].Value -and $h -eq [int]$saved.Groups[2].Value) `
+            "The window opened at $w x $h instead of the saved $($saved.Groups[1].Value) x $($saved.Groups[2].Value)." $report
+    } $dir | Out-Null
+
     $single
-    'PASS: native x64 package, relocated launch, single/side/vertical/picture-in-picture layouts, zoomed view, legacy import, missing-source handling, YUY2 and NV12 on the GPU and RGB32 pipelines, tray icon, minimize and close to tray with camera release and restore.'
+    'PASS: native x64 package, relocated launch, single/side/vertical/picture-in-picture layouts, zoomed view, legacy import, missing-source handling, YUY2 and NV12 on the GPU and RGB32 pipelines, tray icon, minimize and close to tray with camera release and restore, borderless, always on top, full screen, fit to picture and remembered window size.'
 }
 finally {
     Remove-Item -LiteralPath $stage.FullName -Recurse -Force
