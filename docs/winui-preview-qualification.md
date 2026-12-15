@@ -17,7 +17,7 @@ It is **not yet qualified** as a replacement. Every measurement below comes from
 | Session | Remote Desktop, 1522x778 at 125% DPI |
 | Cameras | None normally; one redirected camera ("Insta360 Link 2", NV12 and H264, up to 3840x2160) was present for part of the work |
 | .NET SDK | 11.0.101, Windows SDK 10.0.26100.0, Windows App SDK 2.7.2 |
-| Package | `WebcamWindows.WinUI-win-x64-preview.zip`, 27,014,822 bytes, self-contained Native AOT |
+| Package | `WebcamWindows.WinUI-win-x64-preview.zip`, 27,014,700 bytes, self-contained Native AOT |
 
 The software rasterizer and the Remote Desktop display path limit the shown and present rates (see the variance note below), so those rates say little about what a GPU can do. Do not use them to choose between pipelines on real hardware.
 
@@ -29,7 +29,8 @@ The software rasterizer and the Remote Desktop display path limit the shown and 
 | WinForms application | `dotnet test .\WebcamWindows.Tests\WebcamWindows.Tests.csproj -c Release` | 63 of 63 passed |
 | Package smoke test (Native AOT ZIP, relocated folder) | `.\scripts\Test-WinUIPreview.ps1` | 18 of 18 scenarios passed: single, side by side, vertical and picture-in-picture layouts, zoomed view, legacy settings import, missing source, YUY2 and NV12 on both pipelines, device-loss recovery, two-camera menus, swap and `[ERROR]` marking, tray and lifecycle, window modes, remembered size |
 | Real mouse and keyboard input (development build) | `.\scripts\Test-WinUIInteraction.ps1` | 8 of 8 scenarios passed once: wheel zoom, drag pan, select area, picture-in-picture move and resize, shortcuts, cursor shapes, keyboard-only context menu |
-| Real mouse and keyboard input (Native AOT build) | same script | **Not verified.** The remote input desktop refused cursor and mouse injection during the final session. The AOT smoke test does cover the code paths at startup, but not real pointer behavior |
+| Real mouse and keyboard input (Native AOT build) | same script, run on the ZIP built from a clean clone | 8 of 8 scenarios passed (the same list), so cursor shapes, wheel zoom, drag, and the keyboard menu behave the same under Native AOT. Run through Remote Desktop with injected input, not a physical mouse |
+| Clean checkout | Clone the branch to an empty folder, run `.\scripts\Publish-WinUIPreview.ps1` and `.\scripts\Test-WinUIPreview.ps1` | Passed after fixing a missing icon (the `*.ico` ignore rule had hidden `WebcamWindows.WinUI\webcam_78357.ico`) |
 | Redirected physical camera | Manual run with the camera present | Correct picture on both pipelines; about 10 to 11 frames per second, which is probably the Remote Desktop camera redirection limit rather than the app |
 | Memory soak, 10 minutes, Native AOT | `--benchmark ... --soak` (below) | Bounded; no leak signal |
 
@@ -102,12 +103,13 @@ These cannot be done on the VM. Run them on a normal desktop with real cameras a
 3. **Two physical cameras at once.** Check the Swap command with real devices, per-camera zoom and focus crop memory, per-slot error isolation (unplug one camera and confirm the other keeps running and the failed one shows `[ERROR]`), and USB bandwidth at the default and a higher resolution.
 4. **Real GPU benchmark.** Run `.\scripts\Measure-WinUIPerformance.ps1 -Seconds 30` and the 10 minute soak above on the target GPU, for both pipelines. Use the result to decide the default pipeline and whether to build the zero-copy and texture-pool work.
 5. **Clean host.** A fresh Windows 11 install with no .NET SDK, no Visual C++ runtime, and no Windows App Runtime: extract the ZIP, run the executable, and confirm it starts. Check Windows N editions for the Media Feature Pack message.
-6. **Native AOT real input.** On an interactive session, extract the ZIP and run `.\scripts\Test-WinUIInteraction.ps1 -AppDirectory <folder>` to confirm cursor shapes, wheel zoom, drag, and the keyboard menu under AOT.
+6. **Physical mouse and touch.** The interaction suite injects input and passes under Native AOT on the VM. Confirm the same cursor shapes, wheel zoom, and drag with a real mouse and a trackpad or touch screen.
 7. **Mixed DPI and multiple monitors.** Drag the window between monitors with different scale factors, and check borderless, full screen, and the remembered position after a monitor is removed.
 8. **Accessibility.** Narrator on the menu and status text, Windows high contrast themes, and keyboard-only use.
 9. **Shortcut conflicts.** PowerToys ZoomIt reserves `Ctrl+1` to `Ctrl+4`; the preview also maps the number pad keys. Check other utilities that grab global keys.
 10. **Camera redirection over Remote Desktop.** The Insta360 Link 2 delivered about 10 to 11 fps through redirection. Check the same camera locally to separate the redirection limit from the app.
-11. **Odd crop sizes with NV12.** Chroma is subsampled, so crops with odd sizes or offsets should be checked visually for edge shifts on the GPU pipeline.
+11. **Display throttling.** The shown and present rates varied from 3.5 to 23 fps between identical runs on the VM (see the variance note above). Confirm on a local display that shown and present rates follow the camera rate.
+12. **Odd crop sizes with NV12.** Chroma is subsampled, so crops with odd sizes or offsets should be checked visually for edge shifts on the GPU pipeline.
 
 ## Out of scope for the preview
 
