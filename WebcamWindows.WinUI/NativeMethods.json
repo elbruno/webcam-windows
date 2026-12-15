@@ -1,6 +1,12 @@
 {
   "allowMarshaling": false,
   "comInterop": {
-    "preserveSigMethods": ["IMFAttributes.GetUINT32", "IMFMediaSource.Shutdown"]
+    "preserveSigMethods": [
+      "IMFAttributes.GetUINT32",
+      "IMFAttributes.GetUINT64",
+      "IMFAttributes.GetGUID",
+      "IMFMediaSource.Shutdown",
+      "IMFSourceReader.GetNativeMediaType"
+    ]
   }
 }

@@ -1,245 +1,256 @@
 using System.Diagnostics;
-using System.Runtime.InteropServices;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
-using Microsoft.UI.Xaml.Controls;
-using Microsoft.UI.Xaml.Controls.Primitives;
+using WebcamWindows.Core;
 
 namespace WebcamWindows.WinUI;
 
+// The viewer window. The video fills it, and everything else is a right-click menu, keyboard shortcuts and the
+// notification area icon. This file owns the lifecycle, the settings and the cameras. The other parts of the
+// class draw the scene (MainWindow.Scene), handle pointer and keyboard input (MainWindow.Input), build the
+// menus (MainWindow.Menu), manage the window itself (MainWindow.Windowing) and drive automated runs.
 public sealed partial class MainWindow : Window
 {
-    private readonly PreviewRenderer renderer;
-    private readonly string? resultFile;
-    private readonly string? testVideo;
-    private IReadOnlyList<CameraDevice> devices = [];
-    private CaptureRun? active;
-    private bool loaded;
+    private const string SettingsFileName = "WebcamWindows.WinUI.json";
+    private const string LegacySettingsFileName = "WebcamWindows.json";
+    private static readonly long DeviceRefreshInterval = TimeSpan.FromSeconds(5).Ticks;
+
+    private readonly LaunchOptions options;
+    private readonly ViewerSettings settings;
+    private readonly string? settingsPath;
+    private readonly bool firstRun;
+    private readonly List<string> startupNotes = [];
+    private readonly DispatcherQueue ui;
+    private readonly DeviceLeaseManager leases = new();
+    private readonly CameraSlot[] slots;
+    private readonly Compositor compositor;
+    private readonly DispatcherQueueTimer saveTimer;
+    private readonly DispatcherQueueTimer tickTimer;
+    private readonly Dictionary<string, IReadOnlyList<CameraFormat>> formatCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly CameraDeviceInfo?[] resolved = new CameraDeviceInfo?[2];
+    private IReadOnlyList<CameraDeviceInfo> devices = [];
+    private CameraLayoutMode effectiveLayout;
+    private bool devicesLoaded;
     private bool refreshing;
-    private bool enabled;
+    private long lastEnumeration;
+    private string? platformError;
+    private bool platformStarted;
+    private bool loaded;
     private bool closing;
     private bool closeRequested;
-    private bool platformStarted;
-    private int cameraCount;
-    private int submitted;
-    private string? smokeFrame;
+    private bool settingsWarningShown;
+    private int sceneQueued;
 
-    public MainWindow() : this(null, null)
+    public MainWindow() : this(new LaunchOptions())
     {
     }
 
-    internal MainWindow(string? resultFile, string? testVideo)
+    internal MainWindow(LaunchOptions options)
     {
-        this.resultFile = resultFile;
-        this.testVideo = testVideo;
+        this.options = options;
+        (settingsPath, settings, firstRun) = LoadSettings(options, startupNotes);
+        if (options.IsAutomated)
+        {
+            settings.IsWebcamEnabled = true;
+            settings.IsFullScreen = false;
+            if (options.Videos.Count > 0 || settings.Layout == CameraLayoutMode.Single)
+                settings.Layout = options.Layout;
+        }
+
         InitializeComponent();
-        renderer = new PreviewRenderer(Preview);
-        AppWindow.Resize(new Windows.Graphics.SizeInt32(840, 550));
-        AppWindow.Changed += OnAppWindowChanged;
-        AppWindow.Closing += OnAppWindowClosing;
-        VisibilityChanged += (_, _) => ReconcileCapture();
+        ui = DispatcherQueue;
+        slots = [new CameraSlot("Camera A", leases, ui), new CameraSlot("Camera B", leases, ui)];
+        for (int i = 0; i < slots.Length; i++)
+        {
+            tiles[i].Slot = slots[i];
+            slots[i].Changed += OnSlotChanged;
+            slots[i].Idle += OnSlotIdle;
+            slots[i].Mailbox.PictureChanged = QueueSceneRefresh;
+        }
+
+        compositor = new Compositor(Surface);
+        Surface.CompositionScaleChanged += (_, _) => OnViewportChanged();
+        saveTimer = ui.CreateTimer();
+        saveTimer.Interval = TimeSpan.FromMilliseconds(500);
+        saveTimer.IsRepeating = false;
+        saveTimer.Tick += (_, _) => SaveNow();
+        tickTimer = ui.CreateTimer();
+        tickTimer.Interval = TimeSpan.FromMilliseconds(500);
+        tickTimer.Tick += (_, _) => OnTick();
+
+        BuildOverlay();
+        InitializeWindowing();
+        Root.KeyDown += OnKeyDown;
+        Activated += OnActivated;
         Closed += OnClosed;
+        StartPlatform();
     }
 
-    private bool CanPreview => loaded && !closing && Visible &&
+    // Cameras run only while the window can be seen, so a hidden window never holds a camera.
+    private bool IsShown => Visible && AppWindow.IsVisible &&
         AppWindow.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Minimized };
 
-    private async void OnLoaded(object sender, RoutedEventArgs args)
+    private static (string? Path, ViewerSettings Settings, bool FirstRun) LoadSettings(LaunchOptions options, List<string> notes)
+    {
+        string? path = ResolveSettingsPath(options);
+        if (path is null)
+            return (null, new ViewerSettings(), false);
+
+        string directory = Path.GetDirectoryName(path) ?? AppContext.BaseDirectory;
+        string legacy = Path.Combine(directory, LegacySettingsFileName);
+        if (!File.Exists(legacy))
+            legacy = Path.Combine(AppContext.BaseDirectory, LegacySettingsFileName);
+        SettingsLoadResult result = SettingsStore.Load(path, legacy);
+        notes.AddRange(result.Warnings);
+        if (result.ImportedLegacy)
+            notes.Add($"Imported your settings from {LegacySettingsFileName}. Changes are saved to {SettingsFileName}.");
+        return (path, result.Settings, !File.Exists(path) && !result.ImportedLegacy);
+    }
+
+    private static string? ResolveSettingsPath(LaunchOptions options)
+    {
+        if (options.SettingsFile is not null)
+            return Path.GetFullPath(options.SettingsFile);
+        if (options.IsAutomated)
+            return null;
+
+        string beside = Path.Combine(AppContext.BaseDirectory, SettingsFileName);
+        if (File.Exists(beside) || CanWrite(AppContext.BaseDirectory))
+            return beside;
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "WebcamWindows", SettingsFileName);
+    }
+
+    private static bool CanWrite(string directory)
+    {
+        try
+        {
+            string probe = Path.Combine(directory, $".write-test-{Guid.NewGuid():N}");
+            using (File.Create(probe))
+            {
+            }
+            File.Delete(probe);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private void QueueSave()
+    {
+        if (settingsPath is null || closing)
+            return;
+        saveTimer.Stop();
+        saveTimer.Start();
+    }
+
+    private void SaveNow()
+    {
+        saveTimer.Stop();
+        if (settingsPath is null)
+            return;
+        try
+        {
+            SettingsStore.Save(settingsPath, settings);
+            settingsWarningShown = false;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            Trace.TraceError($"Could not save settings to {settingsPath}: {ex}");
+            if (!settingsWarningShown)
+            {
+                settingsWarningShown = true;
+                Notify($"Settings could not be saved: {ex.Message}");
+            }
+        }
+    }
+
+    private void StartPlatform()
+    {
+        try
+        {
+            MediaFoundation.Start();
+            platformStarted = true;
+        }
+        catch (Exception ex) when (MediaFoundation.IsExpectedFailure(ex))
+        {
+            platformError = ex.Message;
+            Trace.TraceError($"Media Foundation did not start: {ex}");
+        }
+    }
+
+    private void OnLoaded(object sender, RoutedEventArgs args)
     {
         if (loaded)
             return;
         loaded = true;
-        try
+        Root.Focus(FocusState.Programmatic);
+        ApplyWindowMode();
+        ApplyViewport();
+        tickTimer.Start();
+
+        if (startupNotes.Count > 0 && !options.IsAutomated)
+            Notify(string.Join(" ", startupNotes));
+        else if (firstRun)
+            ShowHint("Right-click for options. Scroll to zoom. Press F1 for shortcuts.");
+
+        if (!platformStarted)
         {
-            CameraCapture.StartPlatform();
-            platformStarted = true;
-        }
-        catch (Exception ex) when (IsPreviewError(ex))
-        {
-            RefreshButton.IsEnabled = false;
-            ReportError("Could not start Media Foundation", ex);
-            if (testVideo is not null)
-                CompleteSmoke(Status.Text, false);
+            RefreshScene();
+            if (options.IsAutomated)
+                FinishAutomation(false, $"Could not start Media Foundation: {platformError}");
             return;
         }
 
-        await RefreshCamerasAsync();
-        if (testVideo is not null && !closing)
-        {
-            enabled = true;
-            ReconcileCapture();
-        }
+        if (options.Videos.Count > 0)
+            Reconcile();
+        else
+            _ = RefreshDevicesAsync();
+        if (options.IsAutomated)
+            BeginAutomation();
     }
 
-    private async void OnRefresh(object sender, RoutedEventArgs args) => await RefreshCamerasAsync();
+    private void OnActivated(object sender, WindowActivatedEventArgs args)
+    {
+        if (args.WindowActivationState == WindowActivationState.Deactivated || options.Videos.Count > 0)
+            return;
+        if (Clock.Ticks - lastEnumeration > DeviceRefreshInterval)
+            _ = RefreshDevicesAsync();
+    }
 
-    private async Task RefreshCamerasAsync()
+    private void OnTick()
+    {
+        UpdateTitle();
+        UpdateHud();
+    }
+
+    // Reads the camera list off the UI thread, then lets the cameras follow the result.
+    private async Task RefreshDevicesAsync()
     {
         if (refreshing || closing || !platformStarted)
             return;
-
         refreshing = true;
-        string? selectedLink = SelectedCamera?.SymbolicLink;
-        RefreshButton.IsEnabled = false;
-        Devices.IsEnabled = false;
-        ToggleButton.IsEnabled = false;
-        Status.Text = "Finding cameras...";
         try
         {
-            var cameras = await Task.Run(CameraCapture.Enumerate);
+            IReadOnlyList<CameraDeviceInfo> found = await Task.Run(MediaFoundation.Enumerate);
             if (closing)
                 return;
-            cameraCount = cameras.Count;
-            Devices.Items.Clear();
-            foreach (CameraDevice camera in cameras)
-            {
-                // Add plain XAML strings rather than passing managed camera objects across WinRT.
-                Devices.Items.Add(camera.Name);
-            }
-            devices = cameras;
-            int previousIndex = selectedLink is null ? -1 : FindCamera(selectedLink);
-            Devices.SelectedIndex = previousIndex >= 0 ? previousIndex : selectedLink is null && cameraCount > 0 ? 0 : -1;
-            if (previousIndex < 0 && selectedLink is not null)
-                enabled = false;
-            Status.Text = cameraCount == 0
-                ? "No cameras found. Connect a camera, then select Refresh."
-                : enabled && active is not null ? active.Status :
-                    Devices.SelectedIndex >= 0 ? "Select Start to preview this camera." : "Select a camera.";
+            devices = found;
+            devicesLoaded = true;
+            lastEnumeration = Clock.Ticks;
         }
-        catch (Exception ex) when (IsPreviewError(ex))
+        catch (Exception ex) when (MediaFoundation.IsExpectedFailure(ex))
         {
-            enabled = false;
-            ReportError("Could not list cameras", ex);
-            if (testVideo is not null && !closing)
-                CompleteSmoke(Status.Text, false);
+            devicesLoaded = true;
+            lastEnumeration = Clock.Ticks;
+            Notify($"Could not list cameras: {ex.Message}");
         }
         finally
         {
             refreshing = false;
-            if (!closing)
-            {
-                RefreshButton.IsEnabled = true;
-                Devices.IsEnabled = cameraCount > 0;
-                UpdateToggle();
-                ReconcileCapture();
-            }
-            else
-            {
-                CloseWhenReleased();
-            }
-        }
-    }
-
-    private CameraDevice? SelectedCamera
-    {
-        get
-        {
-            int index = Devices.SelectedIndex;
-            return index >= 0 && index < devices.Count ? devices[index] : null;
-        }
-    }
-
-    private int FindCamera(string symbolicLink)
-    {
-        for (int i = 0; i < devices.Count; i++)
-            if (SameCamera(devices[i].SymbolicLink, symbolicLink))
-                return i;
-        return -1;
-    }
-
-    private static bool SameCamera(string? first, string? second) =>
-        string.Equals(first, second, StringComparison.OrdinalIgnoreCase);
-
-    private void OnDeviceChanged(object sender, SelectionChangedEventArgs args)
-    {
-        if (refreshing)
-            return;
-        if (!enabled)
-            Status.Text = "Select Start to preview this camera.";
-        UpdateToggle();
-        ReconcileCapture();
-    }
-
-    private void OnToggle(object sender, RoutedEventArgs args)
-    {
-        enabled = !enabled;
-        UpdateToggle();
-        ReconcileCapture();
-    }
-
-    private void UpdateToggle()
-    {
-        ToggleButton.Content = enabled ? "Stop" : "Start";
-        ToggleButton.IsEnabled = testVideo is null && !refreshing && (enabled || SelectedCamera is not null);
-    }
-
-    private void OnTopmostChanged(object sender, RoutedEventArgs args)
-    {
-        if (sender is ToggleButton toggle && AppWindow.Presenter is OverlappedPresenter presenter)
-            presenter.IsAlwaysOnTop = toggle.IsChecked == true;
-    }
-
-    private void OnAppWindowChanged(AppWindow sender, AppWindowChangedEventArgs args) => ReconcileCapture();
-
-    private void ReconcileCapture()
-    {
-        if (refreshing || closing)
-            return;
-        CameraDevice? camera = testVideo is null ? SelectedCamera : null;
-        bool shouldRun = enabled && CanPreview && (camera is not null || testVideo is not null);
-        if (active is not null)
-        {
-            if (!shouldRun || !SameCamera(active.Device?.SymbolicLink, camera?.SymbolicLink))
-            {
-                if (!active.Cancellation.IsCancellationRequested)
-                {
-                    active.Cancellation.Cancel();
-                    ClearPreview();
-                    Status.Text = "Stopping preview. Waiting for the camera to release...";
-                }
-            }
-            return;
-        }
-
-        if (shouldRun)
-            StartCapture(camera);
-    }
-
-    private async void StartCapture(CameraDevice? device)
-    {
-        var run = new CaptureRun(device);
-        active = run;
-        Status.Text = run.Status;
-        var dispatcher = DispatcherQueue;
-        CancellationToken token = run.Cancellation.Token;
-        Exception? failure = null;
-        try
-        {
-            await Task.Factory.StartNew(() => CameraCapture.Run(run.Device, testVideo, run.Frames,
-                () => dispatcher.TryEnqueue(() => DisplayLatest(run)), token),
-                token, TaskCreationOptions.LongRunning, TaskScheduler.Default);
-        }
-        catch (OperationCanceledException) when (token.IsCancellationRequested)
-        {
-        }
-        catch (Exception ex) when (IsPreviewError(ex))
-        {
-            failure = ex;
-            enabled = false;
-            if (!closing)
-            {
-                ClearPreview();
-                ReportError("Preview stopped", ex);
-            }
-            else
-            {
-                Trace.TraceError($"Preview failed while closing: {ex}");
-            }
-        }
-        finally
-        {
-            active = null;
-            run.Cancellation.Dispose();
         }
 
         if (closing)
@@ -247,166 +258,151 @@ public sealed partial class MainWindow : Window
             CloseWhenReleased();
             return;
         }
-        if (testVideo is not null)
-        {
-            string result = $"Media Foundation cameras: {cameraCount}{Environment.NewLine}" +
-                $"Presented video frames: {submitted}{Environment.NewLine}{smokeFrame}";
-            bool passed = failure is null && !run.RenderFailed && submitted >= 2;
-            CompleteSmoke(passed ? result : $"{Status.Text}{Environment.NewLine}{failure}{Environment.NewLine}{result}",
-                passed);
-            return;
-        }
-        if (failure is null && !run.RenderFailed && (!enabled || !CanPreview))
-            Status.Text = enabled && !CanPreview ? "Preview paused while the window is hidden." : "Preview stopped.";
-        UpdateToggle();
-        ReconcileCapture();
+        Reconcile();
     }
 
-    private void DisplayLatest(CaptureRun run)
+    private bool HasSource(int index) => options.Videos.Count > 0 ? options.Videos.Count > index : resolved[index] is not null;
+
+    private void ResolveDevices()
     {
-        if (closing || !ReferenceEquals(active, run) || run.Cancellation.IsCancellationRequested || !CanPreview)
+        resolved[0] = resolved[1] = null;
+        if (options.Videos.Count > 0 || devices.Count == 0)
             return;
-        PreviewFrame? frame = run.Frames.TakeLatest();
-        if (frame is null)
-            return;
-        try
+
+        int primary = CameraDeviceInfo.FindIndex(devices, settings.PrimaryDeviceId, settings.LastWebcamName);
+        int secondary = CameraDeviceInfo.FindIndex(devices, settings.SecondaryDeviceId, settings.SecondaryWebcamName);
+        if (primary == secondary)
+            secondary = -1;
+        if (primary < 0)
+            primary = FirstOtherThan(secondary);
+        if (secondary < 0 && settings.Layout != CameraLayoutMode.Single)
+            secondary = FirstOtherThan(primary);
+
+        resolved[0] = primary >= 0 ? devices[primary] : null;
+        resolved[1] = secondary >= 0 ? devices[secondary] : null;
+    }
+
+    private int FirstOtherThan(int excluded)
+    {
+        for (int i = 0; i < devices.Count; i++)
         {
-            if (!renderer.Present(frame, PreviewArea.ActualWidth, PreviewArea.ActualHeight))
-                return;
-            if (testVideo is not null)
-            {
-                submitted++;
-                int bottom = (frame.Height - 1) * frame.Width * 4;
-                smokeFrame = $"Frame: {frame.Width} x {frame.Height}; " +
-                    $"top BGR={Convert.ToHexString(frame.Pixels.AsSpan(0, 3))}; " +
-                    $"bottom BGR={Convert.ToHexString(frame.Pixels.AsSpan(bottom, 3))}";
-            }
-            string status = $"{frame.Width} x {frame.Height} | RGB32 CPU upload | {renderer.Name}";
-            if (run.Status != status)
-                Status.Text = run.Status = status;
+            if (i != excluded)
+                return i;
         }
-        catch (Exception ex) when (IsPreviewError(ex))
+        return -1;
+    }
+
+    private string KeyFor(int index) => resolved[index]?.Id ?? $"test-video-{index}";
+
+    private string SourceName(int index) =>
+        resolved[index]?.Name ?? (options.Videos.Count > index ? Path.GetFileName(options.Videos[index]) : "the camera");
+
+    private SlotSpec? BuildSpec(int index)
+    {
+        CameraDeviceInfo? device = resolved[index];
+        string? video = options.Videos.Count > index ? options.Videos[index] : null;
+        if (device is null && video is null)
+            return null;
+        return new SlotSpec(device, video, index == 0 ? settings.PrimaryResolution : settings.SecondaryResolution,
+            settings.CaptureFrameRate, settings.ViewFor(KeyFor(index)).PreviewFrameRate, options.Output);
+    }
+
+    // Makes the two camera slots match the settings, the camera list and the window state.
+    private void Reconcile()
+    {
+        if (!loaded || closing)
+            return;
+
+        ResolveDevices();
+        bool dual = settings.Layout != CameraLayoutMode.Single && HasSource(1);
+        effectiveLayout = dual ? settings.Layout : CameraLayoutMode.Single;
+        bool ready = options.Videos.Count > 0 || devicesLoaded;
+        bool run = settings.IsWebcamEnabled && IsShown && ready;
+        slots[0].Apply(run ? BuildSpec(0) : null);
+        slots[1].Apply(run && dual ? BuildSpec(1) : null);
+        RefreshScene();
+        UpdateTitle();
+    }
+
+    private void RestartCameras()
+    {
+        if (!settings.IsWebcamEnabled)
+            return;
+        ResolveDevices();
+        _ = RefreshDevicesAsync();
+        for (int i = 0; i < slots.Length; i++)
         {
-            StopAfterRenderError(ex);
+            if (slots[i].Phase == SlotPhase.Failed || slots[i].Phase == SlotPhase.Finished)
+                slots[i].Apply(i == 0 || effectiveLayout != CameraLayoutMode.Single ? BuildSpec(i) : null, retry: true);
+        }
+        RefreshScene();
+    }
+
+    private void OnSlotChanged()
+    {
+        foreach (CameraSlot slot in slots)
+        {
+            if (slot.Session is { Device: { } device, Formats.Count: > 0 } session)
+                formatCache[device.Id] = session.Formats;
+        }
+        RefreshScene();
+        UpdateTitle();
+        if (!closing && !refreshing && options.Videos.Count == 0 && slots.Any(slot => slot.Phase == SlotPhase.Failed) &&
+            Clock.Ticks - lastEnumeration > DeviceRefreshInterval)
+        {
+            _ = RefreshDevicesAsync();
         }
     }
 
-    private void OnPreviewSizeChanged(object sender, SizeChangedEventArgs args)
+    private void OnSlotIdle() => CloseWhenReleased();
+
+    private bool AllSlotsIdle => !slots.Any(slot => slot.IsBusy) && !refreshing;
+
+    private void CloseWhenReleased()
     {
-        if (active is not { Cancellation.IsCancellationRequested: false })
-            return;
-        try { renderer.Resize(args.NewSize.Width, args.NewSize.Height); }
-        catch (Exception ex) when (IsPreviewError(ex)) { StopAfterRenderError(ex); }
+        if (closeRequested && AllSlotsIdle)
+            Close();
     }
 
-    private void StopAfterRenderError(Exception ex)
+    // Closing waits for the cameras to be released so the next launch can open them straight away.
+    private void OnAppWindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
     {
-        enabled = false;
-        if (active is not null)
+        if (!closing)
         {
-            active.RenderFailed = true;
-            active.Cancellation.Cancel();
+            SaveNow();
+            closing = true;
+            DisposeTray();
+            foreach (CameraSlot slot in slots)
+                slot.Apply(null);
         }
-        ClearPreview();
-        ReportError("Could not display video", ex);
-        UpdateToggle();
-    }
-
-    private void ClearPreview()
-    {
-        try { renderer.Clear(); }
-        catch (Exception ex) when (IsPreviewError(ex)) { ReportError("Could not detach the preview", ex); }
+        if (AllSlotsIdle)
+            return;
+        args.Cancel = true;
+        closeRequested = true;
+        ShowStatusOnly("Closing. Waiting for the cameras to be released...");
     }
 
     private void OnClosed(object sender, WindowEventArgs args)
     {
         closing = true;
-        AppWindow.Changed -= OnAppWindowChanged;
-        AppWindow.Closing -= OnAppWindowClosing;
-        active?.Cancellation.Cancel();
-        ClearPreview();
-        if (active is null && !refreshing)
-            StopPlatform();
+        shutDown = true;
+        tickTimer.Stop();
+        saveTimer.Stop();
+        DisposeTray();
+        foreach (CameraSlot slot in slots)
+            slot.Dispose();
+        compositor.Dispose();
+        if (platformStarted)
+        {
+            platformStarted = false;
+            try { MediaFoundation.Stop(); }
+            catch (Exception ex) when (MediaFoundation.IsExpectedFailure(ex)) { Trace.TraceError($"Media Foundation shutdown failed: {ex}"); }
+        }
     }
 
-    private void OnAppWindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
+    private void RequestExit()
     {
-        if (active is null && !refreshing)
-            return;
-        args.Cancel = true;
-        closing = true;
         closeRequested = true;
-        enabled = false;
-        active?.Cancellation.Cancel();
-        ClearPreview();
-        RefreshButton.IsEnabled = Devices.IsEnabled = ToggleButton.IsEnabled = false;
-        Status.Text = "Closing. Waiting for Media Foundation to release the video source...";
-    }
-
-    private void CloseWhenReleased()
-    {
-        if (closeRequested && active is null && !refreshing)
-            Close();
-    }
-
-    private bool StopPlatform()
-    {
-        if (!platformStarted)
-            return true;
-        platformStarted = false;
-        try
-        {
-            CameraCapture.StopPlatform();
-            return true;
-        }
-        catch (Exception ex) when (IsPreviewError(ex))
-        {
-            ReportError("Could not shut down Media Foundation", ex);
-            return false;
-        }
-    }
-
-    private void CompleteSmoke(string result, bool passed)
-    {
-        closing = true;
-        ClearPreview();
-        if (!StopPlatform())
-        {
-            passed = false;
-            result = $"{Status.Text}{Environment.NewLine}{result}";
-        }
-        Environment.ExitCode = passed ? 0 : 1;
-        try
-        {
-            if (resultFile is not null)
-                File.WriteAllText(resultFile, result);
-        }
-        catch (Exception ex) when (IsPreviewError(ex))
-        {
-            Environment.ExitCode = 1;
-            ReportError("Could not write smoke-test result", ex);
-        }
-        Application.Current.Exit();
-    }
-
-    private void ReportError(string operation, Exception ex)
-    {
-        string message = $"{operation} (0x{ex.HResult:X8}): {ex.Message}";
-        Status.Text = message;
-        Trace.TraceError(message);
-    }
-
-    private static bool IsPreviewError(Exception ex) => ex is COMException or IOException or InvalidDataException
-        or TimeoutException or UnauthorizedAccessException or DllNotFoundException or EntryPointNotFoundException
-        || ex.HResult < 0 && (ex.HResult & unchecked((int)0xFFFF0000)) is
-            unchecked((int)0xC00D0000) or unchecked((int)0x887A0000) or unchecked((int)0x80070000);
-
-    private sealed class CaptureRun(CameraDevice? device)
-    {
-        public CameraDevice? Device { get; } = device;
-        public CancellationTokenSource Cancellation { get; } = new();
-        public PreviewFrames Frames { get; } = new();
-        public bool RenderFailed { get; set; }
-        public string Status { get; set; } = device is null ? "Opening smoke-test video..." : $"Opening {device.Name}...";
+        Close();
     }
 }
