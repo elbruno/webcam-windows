@@ -9,3 +9,4 @@ publish/
 *.userosscache
 *.sln.docstates
 *.ico
+!webcam_78357.ico
