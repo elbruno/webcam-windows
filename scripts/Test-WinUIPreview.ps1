@@ -167,6 +167,17 @@ try {
         }
     }
 
+    $nv12 = Join-Path $stage.FullName 'synthetic Nv12 camera.avi'
+    foreach ($case in @(
+        @{ Name = 'rgb32'; Arguments = @($wide, '--pipeline', 'rgb32') },
+        @{ Name = 'NV12 gpu'; Arguments = @($nv12, '--pipeline', 'gpu') },
+        @{ Name = 'two cameras'; Arguments = @($wide, $square, '--layout', 'side', '--pipeline', 'gpu') })) {
+        Test-Scenario "device loss recovery, $($case.Name)" $exe ($case.Arguments + '--recovery') {
+            param($tiles, $w, $h, $report)
+            Assert-That ($report -match 'Recovery: ok \(device losses 1,') 'The renderer did not recover from a lost graphics device.' $report
+        } $dir | Out-Null
+    }
+
     $lifecycle = Test-Scenario 'tray and lifecycle' $exe @($wide, '--pipeline', 'gpu', '--lifecycle') {
         param($tiles, $w, $h, $report)
         foreach ($expected in 'Tray: icon added', 'Tray menu: shown 1 time', 'Minimize: window hidden True, cameras released True',
@@ -199,7 +210,7 @@ try {
     } $dir | Out-Null
 
     $single
-    'PASS: native x64 package, relocated launch, single/side/vertical/picture-in-picture layouts, zoomed view, legacy import, missing-source handling, YUY2 and NV12 on the GPU and RGB32 pipelines, tray icon, minimize and close to tray with camera release and restore, borderless, always on top, full screen, fit to picture and remembered window size.'
+    'PASS: native x64 package, relocated launch, single/side/vertical/picture-in-picture layouts, zoomed view, legacy import, missing-source handling, YUY2 and NV12 on the GPU and RGB32 pipelines, tray icon, minimize and close to tray with camera release and restore, device loss recovery, borderless, always on top, full screen, fit to picture and remembered window size.'
 }
 finally {
     Remove-Item -LiteralPath $stage.FullName -Recurse -Force

@@ -76,11 +76,43 @@ public sealed partial class MainWindow
         report.AppendLine($"Renderer: {compositor.Description}");
         AppendTileLines(report, image, "Tile");
         bool success = true;
+        if (options.Recovery)
+            success = await RunRecoveryAsync(report, image);
         if (options.Lifecycle)
-            success = await RunLifecycleAsync(report);
+            success = await RunLifecycleAsync(report) && success;
         if (options.Modes)
             success = await RunModesAsync(report) && success;
         FinishAutomation(success, report.ToString());
+    }
+
+    // Loses the graphics device on purpose and checks that the compositor rebuilds it and draws the same picture,
+    // including for a source that no longer delivers frames.
+    private async Task<bool> RunRecoveryAsync(StringBuilder report, CapturedImage first)
+    {
+        // A finished test video keeps its last picture but delivers no more frames, so only the redraw can bring it back.
+        long deadline = Environment.TickCount64 + (long)AutomationTimeout.TotalMilliseconds;
+        while (Environment.TickCount64 < deadline && slots.Take(ExpectedTiles).Any(slot => slot.Phase != SlotPhase.Finished))
+            await Task.Delay(50);
+        bool finished = slots.Take(ExpectedTiles).All(slot => slot.Phase == SlotPhase.Finished);
+        CapturedImage before = finished ? await compositor.CaptureAsync().WaitAsync(AutomationTimeout) : first;
+
+        int lossesBefore = compositor.DeviceLosses;
+        compositor.SimulateDeviceLoss();
+        while (Environment.TickCount64 < deadline && compositor.DeviceLosses == lossesBefore)
+            await Task.Delay(20);
+        CapturedImage after = await compositor.CaptureAsync().WaitAsync(AutomationTimeout);
+
+        var expected = new StringBuilder();
+        var actual = new StringBuilder();
+        AppendTileLines(expected, before, "Tile");
+        AppendTileLines(actual, after, "Tile");
+        int losses = compositor.DeviceLosses - lossesBefore;
+        bool same = expected.ToString() == actual.ToString();
+        bool success = finished && losses == 1 && same;
+        report.AppendLine(success
+            ? $"Recovery: ok (device losses {losses}, renderer {compositor.Description}, finished sources, picture unchanged)"
+            : $"Recovery: FAILED (device losses {losses}, sources finished {finished}, picture unchanged {same})\r\n{actual}");
+        return success;
     }
 
     private void AppendTileLines(StringBuilder report, CapturedImage image, string label)

@@ -123,6 +123,13 @@ internal sealed class FrameMailbox
         }
     }
 
+    // The frame the renderer showed last. A renderer that lost its textures uses it to redraw a picture that is not
+    // being updated, such as after a graphics device reset. The camera thread never writes to this buffer.
+    public VideoFrame? Displayed
+    {
+        get { lock (gate) return display; }
+    }
+
     // Drops the picture, for example when the camera stops, so stale video is never shown as live.
     public void Clear()
     {

@@ -1,6 +1,8 @@
 param(
     # The unpackaged build folder or the extracted package folder that holds WebcamWindows.WinUI.exe.
-    [Parameter(Mandatory)][string]$AppDirectory
+    [Parameter(Mandatory)][string]$AppDirectory,
+    # Runs only the scenarios whose name matches this wildcard.
+    [string]$Scenario = '*'
 )
 
 # Drives the real window with the mouse and keyboard and reads back what the viewer did. It moves the pointer,
@@ -36,7 +38,8 @@ public static class Native
 
 $VK = @{ Shift = 0x10; Control = 0x11; Escape = 0x1B; Left = 0x25; Up = 0x26; Right = 0x27; Down = 0x28; Apps = 0x5D
     F3 = 0x72; F11 = 0x7A; Return = 0x0D; Zero = 0x30; One = 0x31; Two = 0x32; Three = 0x33; Four = 0x34
-    B = 0x42; T = 0x54; D = 0x44; F = 0x46; S = 0x53; Plus = 0xBB; Minus = 0xBD }
+    B = 0x42; T = 0x54; D = 0x44; F = 0x46; S = 0x53; Plus = 0xBB; Minus = 0xBD; Pad3 = 0x63; Pad4 = 0x64 }
+# Ctrl+3 and Ctrl+4 are global hotkeys of PowerToys ZoomIt, which swallows them, so the layout chords use the number pad.
 
 function Pause-Input([int]$Milliseconds = 250) { Start-Sleep -Milliseconds $Milliseconds }
 
@@ -114,6 +117,7 @@ function Near([double]$Actual, [double]$Expected, [double]$Tolerance) { [math]::
 
 # Starts the viewer, hands the window to $Act after the first picture arrives, and returns the final state.
 function Invoke-Scenario([string]$Name, [string[]]$Videos, [string[]]$Extra, [scriptblock]$Act, [scriptblock]$Check) {
+    if ($Name -notlike $Scenario) { return }
     $result = Join-Path $script:Dir "$Name.txt"
     Remove-Item "$result*" -ErrorAction SilentlyContinue
     # Each scenario starts from empty settings, so what one scenario stores cannot leak into the next.
@@ -210,20 +214,20 @@ try {
         param($origin, $first)
         $tile = Read-Tile $first 'A'
         MoveTo ($origin.X + $tile.X + 100) ($origin.Y + $tile.Y + 100)
-        Press @($VK.Minus)
-        Press @($VK.Minus)
+        Press @($VK.Plus)
+        Press @($VK.Plus)
         Press @($VK.Left)
         Press @($VK.Zero)
-        Press @($VK.Minus)
+        Press @($VK.Plus)
     } {
         param($state, $first)
         $view = Read-View $state 'A'
-        Assert-That (Near $view.W (1 / 1.15) 0.02) 'Zero resets the view, then one minus zooms in one step.' $state
+        Assert-That (Near $view.W (1 / 1.15) 0.02) 'Zero resets the view, then one plus zooms in one step.' $state
     } | Out-Null
 
     Invoke-Scenario 'keyboard layouts and modes' @($wide, $square) @('--layout', 'side') {
         param($origin, $first)
-        Press @($VK.Control, $VK.Three)
+        Press @($VK.Control, $VK.Pad3)
         Press @($VK.F3)
         Press @($VK.Control, $VK.T)
     } {
@@ -238,7 +242,7 @@ try {
 
     Invoke-Scenario 'layout shortcuts and single toggle' @($wide, $square) @('--layout', 'side') {
         param($origin, $first)
-        Press @($VK.Control, $VK.Four)
+        Press @($VK.Control, $VK.Pad4)
         Press @($VK.D)
         Press @($VK.D)
     } {
@@ -251,16 +255,16 @@ try {
         $inset = Read-Tile $first 'B'
         $left = $origin.X + $inset.X
         $top = $origin.Y + $inset.Y
-        # The header moves the inset to the left and down.
-        Drag ($left + [int]($inset.W / 2)) ($top + 10) ($left + [int]($inset.W / 2) - 120) ($top + 10 + 40)
+        # The inset starts against the bottom edge, so the header drag goes left and up.
+        Drag ($left + [int]($inset.W / 2)) ($top + 10) ($left + [int]($inset.W / 2) - 120) ($top + 10 - 60)
         # The bottom right handle makes it bigger. The inset moved, so aim relative to its new position.
-        Drag ($left - 120 + $inset.W - 8) ($top + 40 + $inset.H - 8) ($left - 120 + $inset.W + 40) ($top + 40 + $inset.H + 10)
+        Drag ($left - 120 + $inset.W - 8) ($top - 60 + $inset.H - 8) ($left - 120 + $inset.W + 40) ($top - 60 + $inset.H + 40)
     } {
         param($state, $first)
-        $before = Read-Inset $first
-        $inset = Read-Inset $state
-        Assert-That ($inset.X -lt $before.X - 0.02 -and $inset.Y -gt $before.Y + 0.02) 'Dragging the header should move the inset left and down.' $state
-        Assert-That ($inset.W -gt $before.W + 0.01) 'Dragging the handle should make the inset larger.' $state
+        $before = Read-Tile $first 'B'
+        $after = Read-Tile $state 'B'
+        Assert-That ($after.X -lt $before.X - 60 -and $after.Y -lt $before.Y - 30) 'Dragging the header should move the inset left and up.' $state
+        Assert-That ($after.W -gt $before.W + 10) 'Dragging the handle should make the inset larger.' $state
     } | Out-Null
 
     'PASS: wheel zoom, drag to pan, select a focus area, zoom keys, layout shortcuts, FPS and always-on-top keys, inset move and resize.'

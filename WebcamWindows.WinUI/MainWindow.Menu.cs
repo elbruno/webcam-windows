@@ -153,6 +153,8 @@ public sealed partial class MainWindow
             yield return MenuNode.Command("Two cameras are needed for the other layouts", () => { }, enabled: false);
     }
 
+    private string DeviceLabel(CameraDeviceInfo device) => failedDevices.Contains(device.Id) ? $"{device.Name} [ERROR]" : device.Name;
+
     private IEnumerable<MenuNode> CameraNodes(int slot)
     {
         int other = 1 - slot;
@@ -161,7 +163,7 @@ public sealed partial class MainWindow
         {
             bool taken = excludeOther && resolved[other]?.Id == device.Id;
             if (!taken)
-                yield return MenuNode.Radio(device.Name, resolved[slot]?.Id == device.Id, () => SelectCamera(slot, device));
+                yield return MenuNode.Radio(DeviceLabel(device), resolved[slot]?.Id == device.Id, () => SelectCamera(slot, device));
         }
         yield return MenuNode.Separator();
         yield return MenuNode.Submenu("Resolution", ResolutionNodes(slot), resolved[slot] is not null);
@@ -175,7 +177,7 @@ public sealed partial class MainWindow
         {
             if (resolved[0]?.Id == device.Id)
                 continue;
-            yield return MenuNode.Radio(device.Name, dual && resolved[1]?.Id == device.Id, () => SelectCamera(1, device));
+            yield return MenuNode.Radio(DeviceLabel(device), dual && resolved[1]?.Id == device.Id, () => SelectCamera(1, device));
         }
         if (dual)
         {

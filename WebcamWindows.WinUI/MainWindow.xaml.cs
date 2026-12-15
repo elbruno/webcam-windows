@@ -29,6 +29,7 @@ public sealed partial class MainWindow : Window
     private readonly DispatcherQueueTimer tickTimer;
     private readonly Dictionary<string, IReadOnlyList<CameraFormat>> formatCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly CameraDeviceInfo?[] resolved = new CameraDeviceInfo?[2];
+    private readonly HashSet<string> failedDevices = new(StringComparer.OrdinalIgnoreCase);
     private IReadOnlyList<CameraDeviceInfo> devices = [];
     private CameraLayoutMode effectiveLayout;
     private bool devicesLoaded;
@@ -341,10 +342,20 @@ public sealed partial class MainWindow : Window
 
     private void OnSlotChanged()
     {
-        foreach (CameraSlot slot in slots)
+        for (int i = 0; i < slots.Length; i++)
         {
+            CameraSlot slot = slots[i];
             if (slot.Session is { Device: { } device, Formats.Count: > 0 } session)
                 formatCache[device.Id] = session.Formats;
+
+            // The menu marks a camera that failed to open, like the WinForms build did, until it opens again.
+            if (resolved[i] is { } source)
+            {
+                if (slot.Phase == SlotPhase.Failed)
+                    failedDevices.Add(source.Id);
+                else if (slot.Phase == SlotPhase.Live)
+                    failedDevices.Remove(source.Id);
+            }
         }
         RefreshScene();
         UpdateTitle();

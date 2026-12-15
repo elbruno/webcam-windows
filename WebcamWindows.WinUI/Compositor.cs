@@ -72,6 +72,8 @@ internal sealed unsafe class Compositor : IDisposable
     private float chainScaleY;
     private bool useWarp;
     private int deviceFailures;
+    private int deviceLosses;
+    private int simulatedLoss;
 
     public Compositor(SwapChainPanel panel)
     {
@@ -88,6 +90,16 @@ internal sealed unsafe class Compositor : IDisposable
     public string Description => description;
 
     public string? LastError => lastError;
+
+    // How many times the graphics device was lost and rebuilt.
+    public int DeviceLosses => Volatile.Read(ref deviceLosses);
+
+    // Makes the next frame fail like a removed graphics device, so the recovery path can be tested without a driver reset.
+    public void SimulateDeviceLoss()
+    {
+        Volatile.Write(ref simulatedLoss, 1);
+        wake.Set();
+    }
 
     public void SetViewport(int pixelWidth, int pixelHeight, double scaleX, double scaleY)
     {
@@ -147,6 +159,8 @@ internal sealed unsafe class Compositor : IDisposable
             catch (Exception ex)
             {
                 bool lost = IsDeviceLoss(ex);
+                if (lost)
+                    Interlocked.Increment(ref deviceLosses);
                 lastError = lost ? $"Graphics device lost (0x{ex.HResult:X8}). Recovering." : ex.Message;
                 description = lost ? "Recovering" : "Error";
                 ReleaseDevice();
@@ -182,22 +196,25 @@ internal sealed unsafe class Compositor : IDisposable
 
         EnsureDevice();
         bool changed = EnsureSwapChain(width, height, scaleX, scaleY) || version != appliedSceneVersion;
+        if (Interlocked.Exchange(ref simulatedLoss, 0) == 1)
+            throw new COMException("Simulated graphics device loss.", HRESULT.DXGI_ERROR_DEVICE_REMOVED.Value);
         latencyWait?.WaitOne(250);
 
         foreach (SceneTile tile in current.Tiles)
         {
-            if (!textures.TryGetValue(tile.Mailbox, out TileTextures? tileTextures))
+            bool fresh = !textures.TryGetValue(tile.Mailbox, out TileTextures? tileTextures);
+            if (fresh)
                 textures[tile.Mailbox] = tileTextures = new TileTextures();
 
             long sequence = tile.Mailbox.Sequence;
-            VideoFrame? frame = tile.Mailbox.TakeLatest();
+            VideoFrame? frame = tile.Mailbox.TakeLatest() ?? (fresh ? tile.Mailbox.Displayed : null);
             if (frame is not null)
             {
-                tileTextures.Upload(device, context, frame);
+                tileTextures!.Upload(device, context, frame);
                 tile.Mailbox.DisplayRate.Record(Clock.Ticks);
                 changed = true;
             }
-            if (sequence != tileTextures.Sequence)
+            if (sequence != tileTextures!.Sequence)
             {
                 tileTextures.Sequence = sequence;
                 if (!tile.Mailbox.HasPicture)
