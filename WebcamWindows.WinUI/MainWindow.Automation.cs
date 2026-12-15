@@ -23,7 +23,7 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            FinishAutomation(false, $"The automated run failed: {ex.Message}");
+            FinishAutomation(false, $"The automated run failed: {ex}");
         }
     }
 
@@ -73,6 +73,13 @@ public sealed partial class MainWindow
         report.AppendLine($"Window: {image.Width} x {image.Height} px (scale {Surface.CompositionScaleX:0.##})");
         report.AppendLine($"Layout: {effectiveLayout}");
         report.AppendLine($"Renderer: {compositor.Description}");
+        AppendTileLines(report, image, "Tile");
+        bool success = !options.Lifecycle || await RunLifecycleAsync(report);
+        FinishAutomation(success, report.ToString());
+    }
+
+    private void AppendTileLines(StringBuilder report, CapturedImage image, string label)
+    {
         double scale = Surface.CompositionScaleX;
         for (int i = 0; i < ExpectedTiles; i++)
         {
@@ -84,9 +91,8 @@ public sealed partial class MainWindow
             int centerX = left + width / 2;
             string upper = Sample(image, centerX, top + height / 4);
             string lower = Sample(image, centerX, top + height * 3 / 4);
-            report.AppendLine($"Tile {(char)('A' + i)}: image {left},{top},{width}x{height} px; top BGR={upper}; bottom BGR={lower}");
+            report.AppendLine($"{label} {(char)('A' + i)}: image {left},{top},{width}x{height} px; format {FormatName(slots[i].Session?.Output)}; top BGR={upper}; bottom BGR={lower}");
         }
-        FinishAutomation(true, report.ToString());
     }
 
     private static string Sample(CapturedImage image, int x, int y)
@@ -111,6 +117,7 @@ public sealed partial class MainWindow
         TimeSpan cpuStart = process.TotalProcessorTime;
         long[] captured = slots.Select(slot => slot.Session?.FramesCaptured ?? 0).ToArray();
         long presentStart = compositor.PresentRate.Total;
+        long[] shownStart = slots.Select(slot => slot.Mailbox.DisplayRate.Total).ToArray();
         await Task.Delay(TimeSpan.FromSeconds(options.Seconds));
 
         process.Refresh();
@@ -121,17 +128,53 @@ public sealed partial class MainWindow
         report.AppendLine($"Layout: {effectiveLayout}");
         report.AppendLine($"Pipeline: {options.Output}");
         report.AppendLine($"Renderer: {compositor.Description}");
+        if (options.Videos.Count == 0)
+            report.AppendLine($"Cameras: {devices.Count} ({string.Join(", ", devices.Select(device => device.Name))})");
         for (int i = 0; i < ExpectedTiles; i++)
         {
             CameraSession? session = slots[i].Session;
             long frames = (session?.FramesCaptured ?? 0) - captured[i];
+            long shown = slots[i].Mailbox.DisplayRate.Total - shownStart[i];
             report.AppendLine($"Tile {(char)('A' + i)}: {tiles[i].Picture.Width}x{tiles[i].Picture.Height} {FormatName(session?.Output)} " +
-                $"capture {frames / seconds:0.0} fps, shown {slots[i].Mailbox.DisplayRate.Rate(Clock.Ticks):0.0} fps");
+                $"capture {frames / seconds:0.0} fps, shown {shown / seconds:0.0} fps");
+            if (options.Videos.Count == 0 && session is not null)
+            {
+                report.AppendLine($"  Native format: {Describe(session.NativeFormat)}");
+                IEnumerable<string> offered = session.Formats
+                    .GroupBy(format => $"{format.Width}x{format.Height} {format.Subtype}")
+                    .Select(group => $"{group.Key} up to {group.Max(format => format.FrameRate):0.#} fps");
+                report.AppendLine($"  Formats offered: {string.Join("; ", offered)}");
+            }
         }
         report.AppendLine($"Present: {(compositor.PresentRate.Total - presentStart) / seconds:0.0} fps");
         report.AppendLine($"CPU: {cpu:0.0} % of one core");
         report.AppendLine($"Working set: {process.WorkingSet64 / (1024.0 * 1024.0):0.0} MB");
+        if (options.PicturePath is { } picturePath)
+            WriteBitmap(picturePath, await compositor.CaptureAsync());
         FinishAutomation(true, report.ToString());
+    }
+
+    private static void WriteBitmap(string path, CapturedImage image)
+    {
+        using var stream = File.Create(path);
+        using var writer = new BinaryWriter(stream);
+        int pixelBytes = image.Bgra.Length;
+        writer.Write((ushort)0x4D42);
+        writer.Write(54 + pixelBytes);
+        writer.Write(0);
+        writer.Write(54);
+        writer.Write(40);
+        writer.Write(image.Width);
+        writer.Write(-image.Height);
+        writer.Write((ushort)1);
+        writer.Write((ushort)32);
+        writer.Write(0);
+        writer.Write(pixelBytes);
+        writer.Write(2835);
+        writer.Write(2835);
+        writer.Write(0);
+        writer.Write(0);
+        writer.Write(image.Bgra);
     }
 
     private string DescribeState()
@@ -139,6 +182,7 @@ public sealed partial class MainWindow
         var text = new StringBuilder();
         for (int i = 0; i < ExpectedTiles; i++)
             text.Append($"Tile {(char)('A' + i)}: {slots[i].Phase} {slots[i].FailureText}. ");
+        text.Append($"Cameras found: {devices.Count} ({string.Join(", ", devices.Select(device => device.Name))}). ");
         text.Append($"Frames presented: {compositor.PresentRate.Total}. Renderer: {compositor.Description}.");
         if (compositor.LastError is { } error)
             text.Append($" Renderer error: {error}");

@@ -30,13 +30,22 @@ function Invoke-Viewer([IO.FileInfo]$Exe, [string[]]$Arguments, [string]$Result,
 }
 
 function Get-Tiles([string]$Report) {
-    foreach ($match in [regex]::Matches($Report, 'Tile ([AB]): image (-?\d+),(-?\d+),(\d+)x(\d+) px; top BGR=(\w+); bottom BGR=(\w+)')) {
+    foreach ($match in [regex]::Matches($Report, 'Tile ([AB]): image (-?\d+),(-?\d+),(\d+)x(\d+) px; (?:format ([\w]+); )?top BGR=(\w+); bottom BGR=(\w+)')) {
         $g = $match.Groups
         [pscustomobject]@{
             Name = $g[1].Value; X = [int]$g[2].Value; Y = [int]$g[3].Value
-            W = [int]$g[4].Value; H = [int]$g[5].Value; Top = $g[6].Value; Bottom = $g[7].Value
+            W = [int]$g[4].Value; H = [int]$g[5].Value; Format = $g[6].Value; Top = $g[7].Value; Bottom = $g[8].Value
         }
     }
+}
+
+# Colors from a YUV conversion can differ from the exact value by a level or two.
+function Test-Color([string]$Actual, [string]$Expected) {
+    for ($i = 0; $i -lt 6; $i += 2) {
+        $difference = [int]::Parse($Actual.Substring($i, 2), 'AllowHexSpecifier') - [int]::Parse($Expected.Substring($i, 2), 'AllowHexSpecifier')
+        if ([math]::Abs($difference) -gt 3) { return $false }
+    }
+    $true
 }
 
 function Assert-That([bool]$Condition, [string]$Message, [string]$Report) {
@@ -143,8 +152,36 @@ try {
     Assert-That ($failure -match 'The sources did not deliver video' -and $failure -match 'Failed') 'The viewer did not report the missing source.' $failure
     Write-Host '  ok  missing source is reported'
 
+    foreach ($format in 'Yuy2', 'Nv12') {
+        $yuv = Join-Path $stage.FullName "synthetic $format camera.avi"
+        New-TestVideo $yuv -Width 96 -Height 64 -Format $format
+        foreach ($pipeline in 'gpu', 'rgb32') {
+            Test-Scenario "$format camera, $pipeline pipeline" $exe @($yuv, '--pipeline', $pipeline) {
+                param($tiles, $w, $h, $report)
+                $a = $tiles[0]
+                $expected = if ($pipeline -eq 'gpu') { $format.ToUpperInvariant() } else { 'RGB32' }
+                Assert-That ($a.Format -eq $expected) "Expected the $expected pixel format." $report
+                Assert-That ((Test-Color $a.Top $Red) -and (Test-Color $a.Bottom $Blue)) 'The converted picture has the wrong colors or is upside down.' $report
+                Assert-That ([math]::Abs($a.W / $a.H - 1.5) -lt 0.05) 'The picture is stretched.' $report
+            } $dir | Out-Null
+        }
+    }
+
+    $lifecycle = Test-Scenario 'tray and lifecycle' $exe @($wide, '--pipeline', 'gpu', '--lifecycle') {
+        param($tiles, $w, $h, $report)
+        foreach ($expected in 'Tray: icon added', 'Tray menu: shown 1 time', 'Minimize: window hidden True, cameras released True',
+            'Tray click: window visible True, picture back True, activations 1', 'Close button: window hidden True',
+            'Tray click again: window visible True, picture back True, activations 2') {
+            Assert-That ($report.Contains($expected)) "Lifecycle check failed: $expected" $report
+        }
+        $restored = [regex]::Match($report, 'Restored tile A: image -?\d+,-?\d+,\d+x\d+ px; format (\w+); top BGR=(\w+); bottom BGR=(\w+)')
+        Assert-That $restored.Success 'The restored picture was not reported.' $report
+        Assert-That ($restored.Groups[1].Value -eq 'RGB32' -and $restored.Groups[2].Value -eq $Red -and $restored.Groups[3].Value -eq $Blue) `
+            'The picture after restoring from the tray is wrong.' $report
+    } $dir | Out-Null
+
     $single
-    'PASS: native x64 package, relocated launch, single/side/vertical/picture-in-picture layouts, zoomed view, legacy import, missing-source handling.'
+    'PASS: native x64 package, relocated launch, single/side/vertical/picture-in-picture layouts, zoomed view, legacy import, missing-source handling, YUY2 and NV12 on the GPU and RGB32 pipelines, tray icon, minimize and close to tray with camera release and restore.'
 }
 finally {
     Remove-Item -LiteralPath $stage.FullName -Recurse -Force

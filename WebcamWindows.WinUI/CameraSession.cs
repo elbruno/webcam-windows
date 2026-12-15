@@ -5,6 +5,8 @@ using Windows.Win32;
 using Windows.Win32.Foundation;
 using Windows.Win32.Media.MediaFoundation;
 using Windows.Win32.System.Com;
+using Windows.Win32.System.Com.StructuredStorage;
+using Windows.Win32.System.Variant;
 using WebcamWindows.Core;
 
 namespace WebcamWindows.WinUI;
@@ -35,6 +37,7 @@ internal sealed unsafe class CameraSession
     private const int MaxDimension = 4096;
     private const int MaxFrameBytes = 4096 * 2160 * 4;
     private const int MaximumLogLines = 64;
+    private static readonly long TestVideoFrameTicks = Stopwatch.Frequency / 25;
 
     private readonly CancellationTokenSource cancellation = new();
     private readonly ConcurrentQueue<string> events = new();
@@ -42,16 +45,18 @@ internal sealed unsafe class CameraSession
     private readonly double cameraFrameRate;
     private readonly FrameOutput output;
     private readonly string? testVideo;
+    private readonly bool loop;
     private long previewIntervalTicks;
     private int state;
     private Task? completion;
 
     public CameraSession(string label, CameraDeviceInfo? device, string? testVideo, FrameMailbox mailbox,
-        SizeI preferredSize, double cameraFrameRate, double previewFrameRate, FrameOutput output)
+        SizeI preferredSize, double cameraFrameRate, double previewFrameRate, FrameOutput output, bool loop = false)
     {
         Label = label;
         Device = device;
         this.testVideo = testVideo;
+        this.loop = loop && testVideo is not null;
         Mailbox = mailbox;
         this.preferredSize = preferredSize;
         this.cameraFrameRate = cameraFrameRate;
@@ -209,6 +214,7 @@ internal sealed unsafe class CameraSession
             operation = "reading a video frame";
             long lastFrame = Stopwatch.GetTimestamp();
             long nextPreview = lastFrame;
+            long due = lastFrame;
             while (!token.IsCancellationRequested)
             {
                 IMFSample* sample = callback.Read(reader, FirstVideoStream, out var flags);
@@ -247,12 +253,25 @@ internal sealed unsafe class CameraSession
 
                     if ((flags & MF_SOURCE_READER_FLAG.MF_SOURCE_READERF_ENDOFSTREAM) != 0)
                     {
+                        if (loop)
+                        {
+                            RewindTestVideo(reader);
+                            continue;
+                        }
                         if (testVideo is not null)
                             return;
                         throw new IOException("The camera ended its video stream.");
                     }
                     if (sample != null && testVideo is not null)
-                        token.WaitHandle.WaitOne(40);
+                    {
+                        // A file is read as fast as possible, so pace it like a 25 fps camera.
+                        due += TestVideoFrameTicks;
+                        TimeSpan wait = Stopwatch.GetElapsedTime(Stopwatch.GetTimestamp(), due);
+                        if (wait > TimeSpan.Zero)
+                            token.WaitHandle.WaitOne(wait);
+                        else
+                            due = Stopwatch.GetTimestamp();
+                    }
                 }
                 finally
                 {
@@ -283,6 +302,16 @@ internal sealed unsafe class CameraSession
                 finally { source->Release(); }
             }
         }
+    }
+
+    // Restarts a test video at its first frame so a benchmark can run longer than the file.
+    private static void RewindTestVideo(IMFSourceReader* reader)
+    {
+        Guid timeFormat = Guid.Empty;
+        var position = new PROPVARIANT();
+        position.vt = VARENUM.VT_I8;
+        position.hVal = 0;
+        reader->SetCurrentPosition(&timeFormat, &position);
     }
 
     private readonly record struct NativeType(int Index, CameraFormat Format);

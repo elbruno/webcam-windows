@@ -21,14 +21,21 @@ public sealed partial class MainWindow
 
     private bool applyingMode;
     private bool lastShown = true;
+    // The presenter is created here and handed to the window, so no cast from AppWindow.Presenter is needed
+    // (the cast fails under Native AOT).
+    private readonly OverlappedPresenter overlapped = OverlappedPresenter.Create();
     private readonly string versionText =
         Assembly.GetExecutingAssembly().GetName().Version?.ToString(2) ?? "0.7";
+
+    private OverlappedPresenterState? PresenterState =>
+        AppWindow.Presenter.Kind == AppWindowPresenterKind.Overlapped ? overlapped.State : null;
 
     private void InitializeWindowing()
     {
         string icon = Path.Combine(AppContext.BaseDirectory, IconFileName);
         if (File.Exists(icon))
             AppWindow.SetIcon(icon);
+        AppWindow.SetPresenter(overlapped);
         AppWindow.Closing += OnAppWindowClosing;
         AppWindow.Changed += OnAppWindowChanged;
         UpdateTitle();
@@ -81,7 +88,7 @@ public sealed partial class MainWindow
 
     private void RememberBounds()
     {
-        if (!loaded || AppWindow.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Restored })
+        if (!loaded || PresenterState != OverlappedPresenterState.Restored)
             return;
         PointInt32 position = AppWindow.Position;
         SizeInt32 size = AppWindow.Size;
@@ -95,8 +102,8 @@ public sealed partial class MainWindow
     // Cameras are only held while the window can be seen. Minimizing to the tray also hides the window.
     private void UpdateVisibility()
     {
-        if (AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized } &&
-            settings.MinimizeToTrayEnabled && AppWindow.IsVisible)
+        if (PresenterState == OverlappedPresenterState.Minimized &&
+            settings.MinimizeToTrayEnabled && AppWindow.IsVisible && !restoringFromTray)
         {
             HideToTray();
         }
@@ -120,13 +127,10 @@ public sealed partial class MainWindow
             }
 
             if (AppWindow.Presenter.Kind != AppWindowPresenterKind.Overlapped)
-                AppWindow.SetPresenter(AppWindowPresenterKind.Overlapped);
-            if (AppWindow.Presenter is OverlappedPresenter presenter)
-            {
-                // The border stays so a borderless window can still be resized from its edges.
-                presenter.SetBorderAndTitleBar(true, !settings.IsBorderless);
-                presenter.IsAlwaysOnTop = settings.TopMost;
-            }
+                AppWindow.SetPresenter(overlapped);
+            // The border stays so a borderless window can still be resized from its edges.
+            overlapped.SetBorderAndTitleBar(true, !settings.IsBorderless);
+            overlapped.IsAlwaysOnTop = settings.TopMost;
         }
         finally
         {
@@ -150,7 +154,7 @@ public sealed partial class MainWindow
         settings.IsBorderless = !settings.IsBorderless;
         ApplyWindowMode();
         // Removing or restoring the title bar should not change how big the picture is.
-        if (client.Width > 0 && client.Height > 0 && AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Restored })
+        if (client.Width > 0 && client.Height > 0 && PresenterState == OverlappedPresenterState.Restored)
             AppWindow.ResizeClient(client);
         QueueSave();
     }
@@ -165,13 +169,13 @@ public sealed partial class MainWindow
     // Keeps the width and changes the height so the window has no empty bands around the picture.
     private void FitWindowToView()
     {
-        if (settings.IsFullScreen || AppWindow.Presenter is not OverlappedPresenter presenter)
+        if (settings.IsFullScreen || PresenterState is null)
         {
             Notify("Leave full screen to fit the window.");
             return;
         }
-        if (presenter.State != OverlappedPresenterState.Restored)
-            presenter.Restore();
+        if (overlapped.State != OverlappedPresenterState.Restored)
+            overlapped.Restore();
 
         double aspect = CameraLayout.FitAspect(effectiveLayout, AspectOf(0), AspectOf(1));
         if (aspect <= 0)

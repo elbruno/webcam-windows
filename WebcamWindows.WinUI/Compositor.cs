@@ -33,6 +33,7 @@ internal sealed record CapturedImage(int Width, int Height, byte[] Bgra);
 internal sealed unsafe class Compositor : IDisposable
 {
     private const int MaxSize = 16384;
+    private const uint MicrosoftVendorId = 0x1414;
     private const uint FrameLatencyFlag = (uint)DXGI_SWAP_CHAIN_FLAG.DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 
     private readonly SwapChainPanel panel;
@@ -351,6 +352,33 @@ internal sealed unsafe class Compositor : IDisposable
         }
     }
 
+    // Names the adapter that really draws. A machine without a GPU, such as a virtual machine, reports a hardware device
+    // that is the Microsoft Basic Render Driver, which runs on the CPU.
+    private static string DescribeAdapter(ID3D11Device* created)
+    {
+        IDXGIDevice* dxgi = null;
+        IDXGIAdapter* adapter = null;
+        try
+        {
+            Guid id = IDXGIDevice.IID_Guid;
+            created->QueryInterface(&id, (void**)&dxgi).ThrowOnFailure();
+            dxgi->GetAdapter(&adapter);
+            DXGI_ADAPTER_DESC adapterDescription = adapter->GetDesc();
+            string name = adapterDescription.Description.ToString().TrimEnd('\0', ' ');
+            bool software = adapterDescription.VendorId == MicrosoftVendorId;
+            return software ? $"Direct3D 11 software renderer ({name})" : $"Direct3D 11 on {name}";
+        }
+        catch (COMException)
+        {
+            return "Direct3D 11 hardware renderer";
+        }
+        finally
+        {
+            if (adapter != null) adapter->Release();
+            if (dxgi != null) dxgi->Release();
+        }
+    }
+
     private void EnsureDevice()
     {
         if (device != null)
@@ -370,7 +398,7 @@ internal sealed unsafe class Compositor : IDisposable
         }
         else
         {
-            description = "Direct3D 11 hardware renderer";
+            description = DescribeAdapter(newDevice);
         }
         device = newDevice;
         context = newContext;

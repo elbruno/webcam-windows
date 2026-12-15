@@ -88,8 +88,7 @@ public sealed partial class MainWindow : Window
     }
 
     // Cameras run only while the window can be seen, so a hidden window never holds a camera.
-    private bool IsShown => Visible && AppWindow.IsVisible &&
-        AppWindow.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Minimized };
+    private bool IsShown => Visible && AppWindow.IsVisible && PresenterState != OverlappedPresenterState.Minimized;
 
     private static (string? Path, ViewerSettings Settings, bool FirstRun) LoadSettings(LaunchOptions options, List<string> notes)
     {
@@ -189,6 +188,7 @@ public sealed partial class MainWindow : Window
         loaded = true;
         Root.Focus(FocusState.Programmatic);
         ApplyWindowMode();
+        UpdateTray();
         ApplyViewport();
         tickTimer.Start();
 
@@ -304,7 +304,8 @@ public sealed partial class MainWindow : Window
         if (device is null && video is null)
             return null;
         return new SlotSpec(device, video, index == 0 ? settings.PrimaryResolution : settings.SecondaryResolution,
-            settings.CaptureFrameRate, settings.ViewFor(KeyFor(index)).PreviewFrameRate, options.Output);
+            settings.CaptureFrameRate, settings.ViewFor(KeyFor(index)).PreviewFrameRate, options.Output,
+            options.IsBenchmark || options.Lifecycle);
     }
 
     // Makes the two camera slots match the settings, the camera list and the window state.
@@ -367,19 +368,31 @@ public sealed partial class MainWindow : Window
     // Closing waits for the cameras to be released so the next launch can open them straight away.
     private void OnAppWindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
     {
-        if (!closing)
+        // The close button keeps the viewer running in the tray when that is what the user asked for.
+        if (!closing && !closeRequested && settings.MinimizeToTrayEnabled && tray is { IsRegistered: true })
         {
-            SaveNow();
-            closing = true;
-            DisposeTray();
-            foreach (CameraSlot slot in slots)
-                slot.Apply(null);
+            args.Cancel = true;
+            HideToTray();
+            return;
         }
+
+        BeginClosing();
         if (AllSlotsIdle)
             return;
         args.Cancel = true;
         closeRequested = true;
         ShowStatusOnly("Closing. Waiting for the cameras to be released...");
+    }
+
+    private void BeginClosing()
+    {
+        if (closing)
+            return;
+        SaveNow();
+        closing = true;
+        DisposeTray();
+        foreach (CameraSlot slot in slots)
+            slot.Apply(null);
     }
 
     private void OnClosed(object sender, WindowEventArgs args)
@@ -400,9 +413,14 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    // The exit path releases the cameras itself before the window is closed.
     private void RequestExit()
     {
         closeRequested = true;
-        Close();
+        BeginClosing();
+        if (AllSlotsIdle)
+            Close();
+        else
+            ShowStatusOnly("Closing. Waiting for the cameras to be released...");
     }
 }

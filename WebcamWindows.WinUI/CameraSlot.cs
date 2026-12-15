@@ -6,13 +6,13 @@ namespace WebcamWindows.WinUI;
 // What a slot should be showing. The window builds one from its settings and hands it to the slot.
 internal sealed record SlotSpec(
     CameraDeviceInfo? Device, string? TestVideo, SizeI Resolution, double CameraFrameRate, double PreviewFrameRate,
-    FrameOutput Output)
+    FrameOutput Output, bool Loop = false)
 {
     // The preview rate can change while the camera keeps running. Everything else needs a restart.
     public bool SameSource(SlotSpec? other) => other is not null &&
         string.Equals(Device?.Id, other.Device?.Id, StringComparison.OrdinalIgnoreCase) &&
         TestVideo == other.TestVideo && Resolution == other.Resolution &&
-        CameraFrameRate == other.CameraFrameRate && Output == other.Output;
+        CameraFrameRate == other.CameraFrameRate && Output == other.Output && Loop == other.Loop;
 }
 
 internal enum SlotPhase
@@ -140,7 +140,7 @@ internal sealed class CameraSlot(string label, DeviceLeaseManager leases, Dispat
                         continue;
 
                     session = new CameraSession(Label, spec.Device, spec.TestVideo, Mailbox, spec.Resolution,
-                        spec.CameraFrameRate, desired.PreviewFrameRate, spec.Output);
+                        spec.CameraFrameRate, desired.PreviewFrameRate, spec.Output, spec.Loop);
                     session.Changed += OnSessionChanged;
                     Session = session;
                     session.Start();

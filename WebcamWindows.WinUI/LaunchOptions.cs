@@ -8,9 +8,9 @@ internal sealed record LaunchOptions
     public const string Usage =
         "Usage: WebcamWindows.WinUI.exe [--settings FILE]\r\n" +
         "       WebcamWindows.WinUI.exe --smoke-test RESULT_FILE VIDEO [VIDEO2] [--layout single|side|top|pip]\r\n" +
-        "                               [--pipeline rgb32|gpu] [--hold SECONDS]\r\n" +
+        "                               [--pipeline rgb32|gpu] [--hold SECONDS] [--lifecycle]\r\n" +
         "       WebcamWindows.WinUI.exe --benchmark RESULT_FILE [VIDEO [VIDEO2]] [--layout ...] [--pipeline rgb32|gpu]\r\n" +
-        "                               [--seconds N]";
+        "                               [--seconds N] [--picture BITMAP_FILE]";
 
     public string? ResultFile { get; init; }
     public IReadOnlyList<string> Videos { get; init; } = [];
@@ -21,15 +21,17 @@ internal sealed record LaunchOptions
     public bool IsBenchmark { get; init; }
     public int Seconds { get; init; } = 10;
     public int HoldSeconds { get; init; }
+    public bool Lifecycle { get; init; }
+    public string? PicturePath { get; init; }
     public bool IsAutomated => IsSmoke || IsBenchmark;
 
     public static LaunchOptions? Parse(string[] args)
     {
         var videos = new List<string>();
-        string? result = null, settings = null;
+        string? result = null, settings = null, picture = null;
         CameraLayoutMode? layout = null;
         var output = FrameOutput.Rgb32;
-        bool smoke = false, benchmark = false;
+        bool smoke = false, benchmark = false, lifecycle = false;
         int seconds = 10, hold = 0;
 
         for (int i = 1; i < args.Length; i++)
@@ -68,6 +70,12 @@ internal sealed record LaunchOptions
                         default: return null;
                     }
                     break;
+                case "--picture":
+                    if (!Take(args, ref i, out picture)) return null;
+                    break;
+                case "--lifecycle":
+                    lifecycle = true;
+                    break;
                 case "--seconds":
                     if (!Take(args, ref i, out string? count) || !int.TryParse(count, out seconds) || seconds is < 1 or > 600)
                         return null;
@@ -86,7 +94,7 @@ internal sealed record LaunchOptions
         }
 
         // A benchmark without videos measures the real cameras.
-        if (smoke && videos.Count == 0)
+        if (smoke && videos.Count == 0 || lifecycle && !smoke)
             return null;
         return new LaunchOptions
         {
@@ -99,7 +107,9 @@ internal sealed record LaunchOptions
             IsSmoke = smoke,
             IsBenchmark = benchmark,
             Seconds = seconds,
-            HoldSeconds = hold
+            HoldSeconds = hold,
+            Lifecycle = lifecycle,
+            PicturePath = picture
         };
     }
 
