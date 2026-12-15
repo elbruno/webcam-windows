@@ -24,10 +24,12 @@ public sealed partial class MainWindow
 
         Keyboard
           F1                    This list
+          Menu key, Shift+F10   Open the menu
           F3                    Show FPS
           F5                    Restart cameras
           F11 / Esc             Full screen / leave full screen
           Ctrl+1 .. Ctrl+4      Single, side by side, vertical, picture in picture
+                                (the number pad works too, for tools that reserve Ctrl+1..4)
           D                     Toggle two cameras
           S                     Swap cameras
           F                     Fit window to the picture

@@ -23,7 +23,8 @@ public sealed partial class MainWindow
     ];
 
     private int menuGroup;
-
+    private int menusOpened;
+    private bool menuOpen;
     private bool CanDual => options.Videos.Count > 0 ? options.Videos.Count >= 2 : devices.Count >= 2;
 
     private void OnContextRequested(UIElement sender, ContextRequestedEventArgs e)
@@ -40,7 +41,16 @@ public sealed partial class MainWindow
     {
         var flyout = new MenuFlyout();
         FillFlyout(flyout.Items, BuildMenu());
-        flyout.Closed += (_, _) => Root.Focus(FocusState.Programmatic);
+        flyout.Opened += (_, _) =>
+        {
+            menusOpened++;
+            menuOpen = true;
+        };
+        flyout.Closed += (_, _) =>
+        {
+            menuOpen = false;
+            Root.Focus(FocusState.Programmatic);
+        };
         return flyout;
     }
 

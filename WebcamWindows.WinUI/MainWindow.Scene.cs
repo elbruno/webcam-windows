@@ -1,6 +1,8 @@
 using System.Text;
 using Microsoft.UI;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Shapes;
@@ -151,6 +153,7 @@ public sealed partial class MainWindow
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(24)
             };
+            AutomationProperties.SetLiveSetting(statusTexts[i], AutomationLiveSetting.Polite);
             statusHosts[i] = new Grid { Visibility = Visibility.Collapsed, Children = { statusTexts[i] } };
             Overlay.Children.Add(statusHosts[i]);
         }
@@ -208,6 +211,8 @@ public sealed partial class MainWindow
     private static Grid CreateBanner(out TextBlock text)
     {
         text = new TextBlock { FontSize = 14, Foreground = new SolidColorBrush(Colors.White), TextWrapping = TextWrapping.Wrap };
+        // A screen reader announces a message when it appears.
+        AutomationProperties.SetLiveSetting(text, AutomationLiveSetting.Polite);
         var pill = new Border
         {
             Background = new SolidColorBrush(Color.FromArgb(0xD0, 0x20, 0x20, 0x20)),

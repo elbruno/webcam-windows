@@ -178,6 +178,14 @@ try {
         } $dir | Out-Null
     }
 
+    $phantom = Invoke-Viewer $exe @('--phantom-cameras') (Join-Path $dir 'phantom cameras.txt') 0
+    Assert-That (!$phantom.Contains('FAILED')) 'A two camera menu check failed.' $phantom
+    foreach ($name in 'both cameras fail to open', 'two cameras assigned', 'error marked', 'failure text', 'camera menu', 'second camera menu',
+        'swap enabled', 'swap', 'camera menu after swap', 'single camera', 'second camera remembered') {
+        Assert-That ($phantom.Contains("Phantom ${name}: ok")) "Two camera check missing: $name" $phantom
+    }
+    Write-Host '  ok  two camera menus, swap and error marking (phantom cameras)'
+
     $lifecycle = Test-Scenario 'tray and lifecycle' $exe @($wide, '--pipeline', 'gpu', '--lifecycle') {
         param($tiles, $w, $h, $report)
         foreach ($expected in 'Tray: icon added', 'Tray menu: shown 1 time', 'Minimize: window hidden True, cameras released True',
@@ -210,7 +218,7 @@ try {
     } $dir | Out-Null
 
     $single
-    'PASS: native x64 package, relocated launch, single/side/vertical/picture-in-picture layouts, zoomed view, legacy import, missing-source handling, YUY2 and NV12 on the GPU and RGB32 pipelines, tray icon, minimize and close to tray with camera release and restore, device loss recovery, borderless, always on top, full screen, fit to picture and remembered window size.'
+    'PASS: native x64 package, relocated launch, single/side/vertical/picture-in-picture layouts, zoomed view, legacy import, missing-source handling, YUY2 and NV12 on the GPU and RGB32 pipelines, tray icon, minimize and close to tray with camera release and restore, device loss recovery, two camera menus with swap and error marking, borderless, always on top, full screen, fit to picture and remembered window size.'
 }
 finally {
     Remove-Item -LiteralPath $stage.FullName -Recurse -Force

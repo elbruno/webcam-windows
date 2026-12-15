@@ -19,6 +19,9 @@ public static class Native
 {
     [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] public struct CURSORINFO { public int Size, Flags; public IntPtr Cursor; public POINT Position; }
+    [DllImport("user32.dll")] public static extern bool GetCursorInfo(ref CURSORINFO info);
+    [DllImport("user32.dll")] public static extern IntPtr LoadCursor(IntPtr instance, IntPtr name);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, int data, UIntPtr extra);
     [DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
@@ -37,7 +40,7 @@ public static class Native
 [void][Native]::SetProcessDPIAware()
 
 $VK = @{ Shift = 0x10; Control = 0x11; Escape = 0x1B; Left = 0x25; Up = 0x26; Right = 0x27; Down = 0x28; Apps = 0x5D
-    F3 = 0x72; F11 = 0x7A; Return = 0x0D; Zero = 0x30; One = 0x31; Two = 0x32; Three = 0x33; Four = 0x34
+    F3 = 0x72; F10 = 0x79; F11 = 0x7A; Return = 0x0D; Zero = 0x30; One = 0x31; Two = 0x32; Three = 0x33; Four = 0x34
     B = 0x42; T = 0x54; D = 0x44; F = 0x46; S = 0x53; Plus = 0xBB; Minus = 0xBD; Pad3 = 0x63; Pad4 = 0x64 }
 # Ctrl+3 and Ctrl+4 are global hotkeys of PowerToys ZoomIt, which swallows them, so the layout chords use the number pad.
 
@@ -114,6 +117,18 @@ function Assert-That([bool]$Condition, [string]$Message, [string]$Report) {
 }
 
 function Near([double]$Actual, [double]$Expected, [double]$Tolerance) { [math]::Abs($Actual - $Expected) -le $Tolerance }
+
+# The standard cursors by their IDC_ resource id.
+$Cursor = @{ Arrow = 32512; Cross = 32515; Hand = 32649; SizeAll = 32646; SizeNwse = 32642 }
+
+function Assert-Cursor([int]$Id, [string]$What, [string]$Report) {
+    Pause-Input 350
+    $info = New-Object Native+CURSORINFO
+    $info.Size = [Runtime.InteropServices.Marshal]::SizeOf([type][Native+CURSORINFO])
+    [void][Native]::GetCursorInfo([ref]$info)
+    $expected = [Native]::LoadCursor([IntPtr]::Zero, [IntPtr]$Id)
+    Assert-That ($info.Cursor -eq $expected) "${What}: expected the standard cursor $Id, got handle $($info.Cursor)." $Report
+}
 
 # Starts the viewer, hands the window to $Act after the first picture arrives, and returns the final state.
 function Invoke-Scenario([string]$Name, [string[]]$Videos, [string[]]$Extra, [scriptblock]$Act, [scriptblock]$Check) {
@@ -240,6 +255,26 @@ try {
         Assert-That ($a.Y + $a.H -le $b.Y + 1) 'The vertical layout should stack the tiles.' $state
     } | Out-Null
 
+    Invoke-Scenario 'keyboard only context menu' @($wide) @() {
+        param($origin, $first)
+        # The Menu key and Shift+F10 are how a keyboard user reaches every command the right-click menu offers.
+        Press @($VK.Apps)
+        Pause-Input 700
+        Press @($VK.Escape)
+        Press @($VK.Shift, $VK.F10)
+        Pause-Input 700
+        Press @($VK.Down)
+        Press @($VK.Escape)
+        Pause-Input 500
+        Press @($VK.Apps)
+        Pause-Input 700
+        Press @($VK.Escape)
+        Pause-Input 500
+    } {
+        param($state, $first)
+        Assert-That ($state -match 'Context menu: opened 3 times, open now False') 'The Menu key and Shift+F10 should each open the context menu, and Escape should close it.' $state
+    } | Out-Null
+
     Invoke-Scenario 'layout shortcuts and single toggle' @($wide, $square) @('--layout', 'side') {
         param($origin, $first)
         Press @($VK.Control, $VK.Pad4)
@@ -267,7 +302,39 @@ try {
         Assert-That ($after.W -gt $before.W + 10) 'Dragging the handle should make the inset larger.' $state
     } | Out-Null
 
-    'PASS: wheel zoom, drag to pan, select a focus area, zoom keys, layout shortcuts, FPS and always-on-top keys, inset move and resize.'
+    Invoke-Scenario 'cursor shapes' @($wide, $square) @('--layout', 'pip') {
+        param($origin, $first)
+        $main = Read-Tile $first 'A'
+        $inset = Read-Tile $first 'B'
+        $mainX = $origin.X + $main.X + 40
+        $mainY = $origin.Y + $main.Y + 40
+        MoveTo $mainX $mainY
+        Assert-Cursor $Cursor.Arrow 'Over an unzoomed picture' $first
+        Assert-That ($inset.X -gt 100) "The inset should start away from the left edge." $first
+        $left = $origin.X + $inset.X
+        $top = $origin.Y + $inset.Y
+        MoveTo ($left + [int]($inset.W / 2)) ($top + 10)
+        Assert-Cursor $Cursor.SizeAll 'Over the inset header' $first
+        MoveTo ($left + $inset.W - 8) ($top + $inset.H - 8)
+        Assert-Cursor $Cursor.SizeNwse 'Over the inset resize handle' $first
+        MoveTo ($left + [int]($inset.W / 2)) ($top + [int]($inset.H / 2))
+        Assert-Cursor $Cursor.SizeAll 'Over the unzoomed inset picture, where a drag moves the inset' $first
+        MoveTo $mainX $mainY
+        [Native]::keybd_event([byte]$VK.Shift, 0, 0, [UIntPtr]::Zero)
+        Pause-Input 200
+        Assert-Cursor $Cursor.Cross 'Over a picture with Shift held' $first
+        [Native]::keybd_event([byte]$VK.Shift, 0, 2, [UIntPtr]::Zero)
+        Assert-Cursor $Cursor.Arrow 'After releasing Shift' $first
+        Wheel 3
+        MoveTo ($mainX + 5) ($mainY + 5)
+        Assert-Cursor $Cursor.Hand 'Over a zoomed picture' $first
+    } {
+        param($state, $first)
+        $view = Read-View $state 'A'
+        Assert-That ($view.W -lt 0.9) 'The wheel should have zoomed the picture.' $state
+    } | Out-Null
+
+    'PASS: wheel zoom, drag to pan, select a focus area, zoom keys, layout shortcuts, FPS and always-on-top keys, keyboard-only context menu, inset move and resize, cursor shapes.'
 }
 finally {
     Remove-Item -LiteralPath $stage.FullName -Recurse -Force -ErrorAction SilentlyContinue

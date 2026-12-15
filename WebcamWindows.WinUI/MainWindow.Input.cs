@@ -29,6 +29,7 @@ public sealed partial class MainWindow
     }
 
     private Gesture gesture;
+    private InputSystemCursorShape cursorShape = InputSystemCursorShape.Arrow;
     private int gestureTile;
     private PointI gestureStart;
     private PointI? lastPointer;
@@ -37,6 +38,9 @@ public sealed partial class MainWindow
     private RectI selection;
     private bool selectArmed;
     private int selectTile;
+    private int gesturesBegun;
+    private int gesturesCommitted;
+    private int gesturesCancelled;
 
     private static PointI ToPoint(Point point) => new((int)Math.Round(point.X), (int)Math.Round(point.Y));
 
@@ -84,9 +88,7 @@ public sealed partial class MainWindow
 
         if (index == 1 && effectiveLayout == CameraLayoutMode.PictureInPicture)
         {
-            var relative = new PointI(p.X - tile.Bounds.X, p.Y - tile.Bounds.Y);
-            PipRegion region = PictureInPicture.HitTest(tile.Bounds.Size, relative, tile.HasPicture && !tile.View.IsFullFrame);
-            Gesture next = region switch
+            Gesture next = PipRegionAt(tile, p) switch
             {
                 PipRegion.Resize => Gesture.PipResize,
                 PipRegion.Move => Gesture.PipMove,
@@ -106,13 +108,67 @@ public sealed partial class MainWindow
 
     private void BeginGesture(Gesture kind, int index, PointI start, PointerRoutedEventArgs e)
     {
+        gesturesBegun++;
         gesture = kind;
         gestureTile = index;
         gestureStart = start;
         gestureStartView = tiles[index].View;
         gestureStartBounds = tiles[index].Bounds;
         Root.CapturePointer(e.Pointer);
+        UpdateCursor();
         e.Handled = true;
+    }
+
+    private PipRegion PipRegionAt(Tile tile, PointI point) => PictureInPicture.HitTest(
+        tile.Bounds.Size, new PointI(point.X - tile.Bounds.X, point.Y - tile.Bounds.Y), tile.HasPicture && !tile.View.IsFullFrame);
+
+    private InputSystemCursorShape DesiredCursor()
+    {
+        switch (gesture)
+        {
+            case Gesture.Pan:
+                return InputSystemCursorShape.Hand;
+            case Gesture.Select:
+                return InputSystemCursorShape.Cross;
+            case Gesture.PipMove:
+                return InputSystemCursorShape.SizeAll;
+            case Gesture.PipResize:
+                return InputSystemCursorShape.SizeNorthwestSoutheast;
+        }
+
+        if (lastPointer is not { } p)
+            return InputSystemCursorShape.Arrow;
+        int index = HitTile(p);
+        if (index < 0)
+            return InputSystemCursorShape.Arrow;
+        Tile tile = tiles[index];
+        if (tile.HasPicture && (selectArmed ? index == selectTile : IsDown(VirtualKey.Shift)))
+            return InputSystemCursorShape.Cross;
+        if (index == 1 && effectiveLayout == CameraLayoutMode.PictureInPicture)
+        {
+            switch (PipRegionAt(tile, p))
+            {
+                case PipRegion.Resize:
+                    return InputSystemCursorShape.SizeNorthwestSoutheast;
+                case PipRegion.Move:
+                    return InputSystemCursorShape.SizeAll;
+                case PipRegion.Content:
+                    return InputSystemCursorShape.Hand;
+                default:
+                    return InputSystemCursorShape.Arrow;
+            }
+        }
+        return tile.HasPicture && !tile.View.IsFullFrame && tile.Image.Contains(p) ? InputSystemCursorShape.Hand : InputSystemCursorShape.Arrow;
+    }
+
+    // Shows what a drag from here would do: pan a zoomed picture, select an area, or move and resize the inset.
+    private void UpdateCursor()
+    {
+        InputSystemCursorShape shape = DesiredCursor();
+        if (cursorShape == shape)
+            return;
+        cursorShape = shape;
+        Root.ShowCursor(shape);
     }
 
     private void BeginWindowDrag()
@@ -138,6 +194,7 @@ public sealed partial class MainWindow
                 pipHover = over;
                 UpdateOverlay();
             }
+            UpdateCursor();
             return;
         }
 
@@ -184,6 +241,7 @@ public sealed partial class MainWindow
             pipHover = false;
             UpdateOverlay();
         }
+        UpdateCursor();
     }
 
     private void EndGesture(bool commit)
@@ -192,6 +250,10 @@ public sealed partial class MainWindow
         if (finished == Gesture.None)
             return;
 
+        if (commit)
+            gesturesCommitted++;
+        else
+            gesturesCancelled++;
         gesture = Gesture.None;
         Root.ReleasePointerCaptures();
         Tile tile = tiles[gestureTile];
@@ -241,6 +303,7 @@ public sealed partial class MainWindow
         selection = RectI.Empty;
         if (!selectArmed)
             hintHost.Visibility = Visibility.Collapsed;
+        UpdateCursor();
         RefreshScene();
     }
 
@@ -267,6 +330,7 @@ public sealed partial class MainWindow
         }
         StoreView(tile.Key, tile.View.Zoom(factor, anchorX, anchorY, tile.Picture));
         RefreshScene();
+        UpdateCursor();
         QueueSave();
     }
 
@@ -275,6 +339,7 @@ public sealed partial class MainWindow
         Tile tile = tiles[index];
         StoreView(tile.Key, tile.View.Reset());
         RefreshScene();
+        UpdateCursor();
         QueueSave();
     }
 
@@ -299,6 +364,7 @@ public sealed partial class MainWindow
         }
         selectArmed = true;
         selectTile = index;
+        UpdateCursor();
         ShowHint("Drag around the subject. Escape cancels.");
     }
 
@@ -306,6 +372,7 @@ public sealed partial class MainWindow
     {
         selectArmed = false;
         hintHost.Visibility = Visibility.Collapsed;
+        UpdateCursor();
     }
 
     private void OnDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
@@ -321,6 +388,8 @@ public sealed partial class MainWindow
 
     private void OnKeyDown(object sender, KeyRoutedEventArgs e)
     {
+        if (e.Key == VirtualKey.Shift)
+            UpdateCursor();
         bool control = IsDown(VirtualKey.Control);
         bool handled = true;
         int tile = KeyboardTile();

@@ -56,6 +56,11 @@ public sealed partial class MainWindow
 
     private async Task RunSmokeAsync()
     {
+        if (options.PhantomCameras)
+        {
+            await RunPhantomAsync();
+            return;
+        }
         if (!await WaitForPicturesAsync())
         {
             FinishAutomation(false, $"The sources did not deliver video. {DescribeState()}");
@@ -264,6 +269,10 @@ public sealed partial class MainWindow
             state.AppendLine($"Layout: {effectiveLayout} (setting {settings.Layout}, last dual {settings.LastDualLayout})");
             state.AppendLine($"Modes: full screen {settings.IsFullScreen}, borderless {settings.IsBorderless}, top most {settings.TopMost}, show FPS {settings.ShowFps}");
             state.AppendLine($"Inset: x {settings.InsetX:0.###}, y {settings.InsetY:0.###}, width {settings.InsetWidth:0.###}");
+            state.AppendLine($"Context menu: opened {menusOpened} times, open now {menuOpen}");
+            state.AppendLine($"Gestures: {gesturesBegun} begun, {gesturesCommitted} committed, {gesturesCancelled} cancelled");
+            state.AppendLine("Slots: " + string.Join(", ", slots.Select((slot, i) =>
+                $"{(char)('A' + i)} {slot.Phase}{(slot.FailureText is { } failure ? $" ({failure})" : "")}")));
             for (int i = 0; i < ExpectedTiles; i++)
             {
                 CameraViewSettings view = tiles[i].View;

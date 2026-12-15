@@ -255,7 +255,9 @@ internal sealed unsafe class CameraSession
                     {
                         if (loop)
                         {
-                            RewindTestVideo(reader);
+                            operation = "rewinding the test video";
+                            RewindTestVideo(reader, token);
+                            operation = "reading a video frame";
                             continue;
                         }
                         if (testVideo is not null)
@@ -304,14 +306,27 @@ internal sealed unsafe class CameraSession
         }
     }
 
-    // Restarts a test video at its first frame so a benchmark can run longer than the file.
-    private static void RewindTestVideo(IMFSourceReader* reader)
+    // Restarts a test video at its first frame so a benchmark can run longer than the file. Media Foundation
+    // occasionally refuses a seek issued right after the end of the stream, and accepts it a moment later.
+    private static void RewindTestVideo(IMFSourceReader* reader, CancellationToken token)
     {
         Guid timeFormat = Guid.Empty;
         var position = new PROPVARIANT();
         position.vt = VARENUM.VT_I8;
         position.hVal = 0;
-        reader->SetCurrentPosition(&timeFormat, &position);
+        const int InvalidRequest = unchecked((int)0xC00D36B2);
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                reader->SetCurrentPosition(&timeFormat, &position);
+                return;
+            }
+            catch (COMException ex) when (ex.HResult == InvalidRequest && attempt < 20)
+            {
+                token.WaitHandle.WaitOne(10);
+            }
+        }
     }
 
     private readonly record struct NativeType(int Index, CameraFormat Format);

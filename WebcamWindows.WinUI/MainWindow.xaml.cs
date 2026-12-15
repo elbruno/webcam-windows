@@ -3,6 +3,7 @@ using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using WebcamWindows.Core;
+using VirtualKey = Windows.System.VirtualKey;
 
 namespace WebcamWindows.WinUI;
 
@@ -83,6 +84,11 @@ public sealed partial class MainWindow : Window
         BuildOverlay();
         InitializeWindowing();
         Root.KeyDown += OnKeyDown;
+        Root.KeyUp += (_, e) =>
+        {
+            if (e.Key == VirtualKey.Shift)
+                UpdateCursor();
+        };
         Activated += OnActivated;
         Closed += OnClosed;
         StartPlatform();
@@ -236,7 +242,7 @@ public sealed partial class MainWindow : Window
         refreshing = true;
         try
         {
-            IReadOnlyList<CameraDeviceInfo> found = await Task.Run(MediaFoundation.Enumerate);
+            IReadOnlyList<CameraDeviceInfo> found = options.PhantomCameras ? PhantomDevices : await Task.Run(MediaFoundation.Enumerate);
             if (closing)
                 return;
             devices = found;
