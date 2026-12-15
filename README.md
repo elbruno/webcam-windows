@@ -87,6 +87,23 @@ When updating an existing installation, back up and keep its `WebcamWindows.json
 
 Right-click the video area or tray icon to select `Camera Mode`. For two cameras, choose `Primary Camera`, `Secondary Camera`, and `Camera Layout`. In picture-in-picture mode, drag the inset to move it or its bottom-right corner to resize it.
 
+## WinUI 3 / Native AOT preview
+
+The separate Windows x64 preview supports one live camera at a time, camera switching and refresh, Start/Stop, aspect-ratio-preserving resize, and always-on-top. Minimizing pauses capture; restoring resumes it if it was running. Select a camera and click **Start**. Camera access for desktop apps must be enabled in Windows, and Windows N editions may need the Media Feature Pack.
+
+Extract the entire ZIP into a folder, then run `WebcamWindows.WinUI.exe`. Keep the DLLs and `.pri` files alongside it. The preview does not require a separate .NET or Windows App Runtime installer. Clean-host, physical-camera, and Windows-build compatibility are not yet qualified.
+
+This is not a replacement for the WinForms release. Use WinForms for two cameras, picture-in-picture, focus/zoom, format selection, saved settings, and tray controls. The WinUI preview uses the negotiated source mode and targets up to 30 FPS for display. It uses Media Foundation RGB32 conversion and uploads frames from CPU memory to Direct3D 11; this is not a zero-copy GPU pipeline or a measured performance improvement.
+
+To publish the ZIP and test it from a relocated folder, use a Windows x64 machine with the .NET 11 SDK, Visual Studio C++ x64 build tools, and Windows SDK 10.0.26100.0. Run the tests in an interactive Windows session:
+
+```powershell
+.\scripts\Publish-WinUIPreview.ps1
+.\scripts\Test-WinUIPreview.ps1
+```
+
+The output is `publish\WebcamWindows.WinUI-win-x64-preview.zip`. The smoke test uses synthetic video, not a webcam. It checks the native x64 executable, compiled XAML, asynchronous frame delivery, RGB32 orientation, Direct3D 11 submission, and missing-source handling.
+
 ## Why?
 
 When using an **ATEM Mini Pro** as a USB-C webcam device in **Multiview** mode, Windows just sees it as “a webcam”. Most webcam programs:
@@ -193,7 +210,7 @@ The app opts in to .NET 11 runtime async. The publish profile also uses non-comp
 
 For the two-camera lifecycle review, prioritized reliability fixes, FPS/memory options, and hardware qualification plan, see the [performance, security, and stability audit](docs/audits/2026-11-29-performance-security-stability.md). The audit does not establish the application as the cause of a Windows blue screen.
 
-The [WinUI 3 and Native AOT migration plan](docs/plans/winui-native-aot-migration.md) describes a proposed C# Media Foundation/Direct3D replacement, efficiency profiles, and portable deployment. It is not implemented; the current WinForms application remains the default until functional and measured resource-use gates pass.
+See the [WinUI 3 and Native AOT migration plan](docs/plans/winui-native-aot-migration.md) for the original feasibility probe, preview status, and remaining qualification gates.
 
 Create the self-contained Windows x64 executable:
 

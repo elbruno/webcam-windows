@@ -1,0 +1,6 @@
+{
+  "allowMarshaling": false,
+  "comInterop": {
+    "preserveSigMethods": ["IMFAttributes.GetUINT32", "IMFMediaSource.Shutdown"]
+  }
+}

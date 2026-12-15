@@ -1,6 +1,6 @@
 # WinUI 3 and Native AOT migration plan
 
-**Status: planned, not implemented.** This document does not change the current WinForms application or establish any performance improvement. Implementation must begin with a working Windows build environment, a measured baseline, and a published Native AOT feasibility prototype.
+**Status: single-camera Native AOT preview.** The WinForms application is unchanged and remains the default. The separate [WinUI preview](../../WebcamWindows.WinUI) can select a Media Foundation camera and display video through Direct3D 11. The published preview has passed synthetic-video tests, not physical-camera, clean-host, feature-parity, or performance qualification.
 
 ## Goal and decisions
 
@@ -54,6 +54,19 @@ Keep composition explicit. Do not add runtime plugins, reflection-based service 
 | document-and-promote | Document results; change the default release only when gates pass. | qualify-replacement |
 
 ## Toolchain, baseline, and feasibility
+
+The standalone [Native AOT probe](../../prototypes/WinUI.AotProbe) uses .NET 11, Windows App SDK WinUI 2.7.2, and CsWin32 0.3.371 with the Windows x64 C++ linker. It is not part of the WinForms solution or its release. Publish it on Windows with:
+
+```powershell
+dotnet publish .\prototypes\WinUI.AotProbe\WinUI.AotProbe.csproj -c Release -r win-x64 `
+  -o '.\publish\WinUI AOT probe'
+```
+
+Run `WinUI.AotProbe.exe` from that folder, keeping all files together. For a smoke test, pass `--smoke-test` followed by a writable result-file path and wait for the process to exit. `EnableMsixTooling` is required to include the application's compiled XAML resource index in the unpackaged folder; it does not change the app to packaged deployment.
+
+The published executable loaded compiled XAML from a path with spaces, enumerated video devices through Media Foundation, and submitted a synthetic frame through a WinUI `SwapChainPanel` using Direct3D 11. Media Foundation found zero camera devices on the test host. The probe does not open devices or exercise frame callbacks. Clean-host deployment, live capture, and comparable resource measurements are still required.
+
+The standalone WinUI preview builds on that probe with a generated COM callback, one outstanding asynchronous Media Foundation read, and a bounded latest-frame handoff. It uses CPU RGB32 conversion and upload, not GPU-native capture or composition. It does not negotiate a user-selected source format, import settings, or implement dual-camera, focus, or tray features. The [package smoke test](../../scripts/Test-WinUIPreview.ps1) drives the same callback and presentation pipeline using a local video file, without opening a camera. See the [README](../../README.md#winui-3--native-aot-preview) for build and run commands.
 
 - Verify the .NET SDK, Windows SDK, Native AOT native linker prerequisites, WinUI build tools, and approved package access. Pin supported stable Windows App SDK and compatible C#/WinRT and C#/Win32 versions.
 - Check .NET, Windows App SDK, native dependencies, and Windows servicing requirements together. A compile target is not the minimum runtime OS; Windows App SDK's minimum alone does not establish application compatibility.
