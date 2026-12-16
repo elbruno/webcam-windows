@@ -103,6 +103,10 @@ Settings are saved next to the executable as `WebcamWindows.WinUI.json`, or unde
 
 The preview has no toolbar, no audio, no recording, and no virtual camera. Camera access for desktop apps must be enabled in Windows, and Windows N editions may need the Media Feature Pack.
 
+### Camera privacy
+
+The WinUI preview processes and displays camera frames on your device. Normal use does not record, save, or transmit those frames, and the viewer does not send telemetry. Camera choices and view preferences are stored locally. An explicitly requested benchmark snapshot writes an image only to the local path you supply.
+
 Extract the entire ZIP into a folder, then run `WebcamWindows.WinUI.exe`. Keep the DLLs and `.pri` files alongside it. The preview does not require a separate .NET or Windows App Runtime installer.
 
 By default the preview asks Media Foundation for RGB32 frames and uploads them to a Direct3D 11 swap chain. `--pipeline gpu` starts the experimental path that captures NV12 or YUY2 and converts it in a shader. Neither path is zero-copy. Measurements, the decision about the GPU path, and the checklist of hardware still to qualify (physical cameras, a real GPU, a clean host) are in the [WinUI preview qualification report](docs/winui-preview-qualification.md). Until that checklist is done, treat this as a preview and keep the WinForms release for production use.
@@ -117,6 +121,8 @@ To publish the ZIP and test it from a relocated folder, use a Windows x64 machin
 The output is `publish\WebcamWindows.WinUI-win-x64-preview.zip`. The smoke test uses synthetic video and simulated cameras, not a physical webcam. It runs 18 scenarios against the relocated package: the native x64 executable, compiled XAML, the four layouts, YUY2 and NV12 on both pipelines, zoomed views and settings import, missing and failing sources, device-loss recovery, the tray, window modes, and remembered window size.
 
 Two more scripts help when changing the preview. `.\scripts\Test-WinUIInteraction.ps1 -AppDirectory <folder>` drives the real window with the mouse and keyboard (zoom, pan, select, picture-in-picture, shortcuts, cursor shapes, the keyboard-only menu), so run it on a machine nobody is using. `.\scripts\Measure-WinUIPerformance.ps1` runs the benchmark over looping synthetic sources and prints capture, shown, and present rates, CPU, and memory. For a memory soak, run `WebcamWindows.WinUI.exe --benchmark RESULT_FILE VIDEO VIDEO --layout side --seconds 600 --soak`: it keeps changing the layout, window size, zoom, and crop while the sources play, and samples memory every 15 seconds.
+
+For maintainers preparing the x64 and ARM64 installers, see the [WinUI installer release checklist](docs/winui-installers.md). The WinForms download and portable WinUI ZIP keep their existing behavior.
 
 ## Why?
 
