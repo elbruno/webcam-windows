@@ -15,6 +15,7 @@ public sealed partial class MainWindow : Window
 {
     private const string SettingsFileName = "WebcamWindows.WinUI.json";
     private const string LegacySettingsFileName = "WebcamWindows.json";
+    private const string InstalledMarkerFileName = "WebcamWindows.WinUI.installed";
     private static readonly long DeviceRefreshInterval = TimeSpan.FromSeconds(5).Ticks;
 
     private readonly LaunchOptions options;
@@ -99,14 +100,20 @@ public sealed partial class MainWindow : Window
 
     private static (string? Path, ViewerSettings Settings, bool FirstRun) LoadSettings(LaunchOptions options, List<string> notes)
     {
-        string? path = ResolveSettingsPath(options);
+        bool installed = options.SettingsFile is null && !options.IsAutomated &&
+            File.Exists(Path.Combine(AppContext.BaseDirectory, InstalledMarkerFileName));
+        string? path = ResolveSettingsPath(options, installed);
         if (path is null)
             return (null, new ViewerSettings(), false);
 
-        string directory = Path.GetDirectoryName(path) ?? AppContext.BaseDirectory;
-        string legacy = Path.Combine(directory, LegacySettingsFileName);
-        if (!File.Exists(legacy))
-            legacy = Path.Combine(AppContext.BaseDirectory, LegacySettingsFileName);
+        string? legacy = null;
+        if (!installed)
+        {
+            string directory = Path.GetDirectoryName(path) ?? AppContext.BaseDirectory;
+            legacy = Path.Combine(directory, LegacySettingsFileName);
+            if (!File.Exists(legacy))
+                legacy = Path.Combine(AppContext.BaseDirectory, LegacySettingsFileName);
+        }
         SettingsLoadResult result = SettingsStore.Load(path, legacy);
         notes.AddRange(result.Warnings);
         if (result.ImportedLegacy)
@@ -114,12 +121,15 @@ public sealed partial class MainWindow : Window
         return (path, result.Settings, !File.Exists(path) && !result.ImportedLegacy);
     }
 
-    private static string? ResolveSettingsPath(LaunchOptions options)
+    private static string? ResolveSettingsPath(LaunchOptions options, bool installed)
     {
         if (options.SettingsFile is not null)
             return Path.GetFullPath(options.SettingsFile);
         if (options.IsAutomated)
             return null;
+        if (installed)
+            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "WebcamWindows", "Installed", SettingsFileName);
 
         string beside = Path.Combine(AppContext.BaseDirectory, SettingsFileName);
         if (File.Exists(beside) || CanWrite(AppContext.BaseDirectory))

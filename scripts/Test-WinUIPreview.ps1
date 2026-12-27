@@ -1,11 +1,14 @@
 param(
-    [string]$ZipPath = (Join-Path $PSScriptRoot '..\publish\WebcamWindows.WinUI-win-x64-preview.zip'),
-    # Runs an unpackaged build folder directly and skips the package checks. Useful while developing.
-    [string]$AppDirectory
+    [string]$ZipPath,
+    # Runs an application folder directly and skips the ZIP checks.
+    [string]$AppDirectory,
+    [ValidateSet('x64', 'arm64')]
+    [string]$Architecture = 'x64'
 )
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'New-TestVideo.ps1')
+. (Join-Path $PSScriptRoot 'WinUIPayload.ps1')
 
 $Red = '0000FF'
 $Blue = 'FF0000'
@@ -70,28 +73,12 @@ try {
         $exe = Get-Item -LiteralPath (Join-Path (Resolve-Path $AppDirectory) 'WebcamWindows.WinUI.exe')
     }
     else {
+        if (!$ZipPath) {
+            $ZipPath = Join-Path $PSScriptRoot "..\publish\WebcamWindows.WinUI-win-$Architecture-preview.zip"
+        }
         $app = Join-Path $stage.FullName 'relocated app'
         Expand-Archive -LiteralPath $ZipPath -DestinationPath $app
-        $exe = Get-Item -LiteralPath (Join-Path $app 'WebcamWindows.WinUI.exe')
-        if (!(Test-Path -LiteralPath (Join-Path $app 'WebcamWindows.WinUI.pri')) -or
-            (Get-ChildItem -LiteralPath $app -Filter 'coreclr.dll' -Recurse -File)) {
-            throw 'Expected compiled XAML resources and no CoreCLR payload.'
-        }
-
-        $pe = [IO.BinaryReader]::new($exe.OpenRead())
-        try {
-            $pe.BaseStream.Position = 0x3c
-            $header = $pe.ReadUInt32()
-            $pe.BaseStream.Position = $header
-            if ($pe.ReadUInt32() -ne 0x4550 -or $pe.ReadUInt16() -ne 0x8664) {
-                throw 'The executable is not a Windows x64 PE.'
-            }
-            $pe.BaseStream.Position = $header + 24 + 112 + 14 * 8
-            if (($pe.ReadUInt32() -bor $pe.ReadUInt32()) -ne 0) {
-                throw 'The native executable has a CLR header.'
-            }
-        }
-        finally { $pe.Dispose() }
+        $exe = Get-WinUIExecutable $app $Architecture
     }
 
     $wide = Join-Path $stage.FullName 'synthetic wide camera.avi'
@@ -218,7 +205,8 @@ try {
     } $dir | Out-Null
 
     $single
-    'PASS: native x64 package, relocated launch, single/side/vertical/picture-in-picture layouts, zoomed view, legacy import, missing-source handling, YUY2 and NV12 on the GPU and RGB32 pipelines, tray icon, minimize and close to tray with camera release and restore, device loss recovery, two camera menus with swap and error marking, borderless, always on top, full screen, fit to picture and remembered window size.'
+    $build = if ($AppDirectory) { 'direct application launch' } else { "native $Architecture package and relocated launch" }
+    "PASS: $build, single/side/vertical/picture-in-picture layouts, zoomed view, legacy import, missing-source handling, YUY2 and NV12 on the GPU and RGB32 pipelines, tray icon, minimize and close to tray with camera release and restore, device loss recovery, two camera menus with swap and error marking, borderless, always on top, full screen, fit to picture and remembered window size."
 }
 finally {
     Remove-Item -LiteralPath $stage.FullName -Recurse -Force
